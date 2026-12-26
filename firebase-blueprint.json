@@ -1,0 +1,58 @@
+{
+  "entities": {
+    "DeviceSetup": {
+      "title": "DeviceSetup",
+      "description": "Estado de vinculação e permissões irreversíveis do dispositivo E no aplicativo H & E.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID do usuário autenticado via Google.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "pairingCode": {
+          "type": "string",
+          "description": "Código de vinculação inserido pelo usuário.",
+          "minLength": 4,
+          "maxLength": 16,
+          "pattern": "^[A-Z0-9]{4,16}$"
+        },
+        "grantedPermissions": {
+          "type": "array",
+          "description": "Lista das permissões do dispositivo já ativadas (máximo de 6, irreversíveis)."
+        },
+        "stage": {
+          "type": "string",
+          "description": "Etapa atual do dispositivo após login e código.",
+          "enum": ["permissions", "locked"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Data/hora de criação definida pelo servidor."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Data/hora da última atualização definida pelo servidor."
+        }
+      },
+      "required": [
+        "ownerId",
+        "pairingCode",
+        "grantedPermissions",
+        "stage",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/devices/{userId}": {
+      "schema": { "$ref": "#/entities/DeviceSetup" },
+      "description": "Documento privado de configuração do dispositivo vinculado ao usuário autenticado."
+    }
+  }
+}

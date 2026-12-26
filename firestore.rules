@@ -1,0 +1,88 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAllowedPermissionList(perms) {
+      return perms is list
+        && perms.size() <= 6
+        && perms.hasOnly(['screen', 'camera', 'microphone', 'location', 'notifications', 'background'])
+        && (perms.size() == 0 || perms[0] is string);
+    }
+
+    function isValidDeviceSetup(data, userId) {
+      return data.keys().hasAll(['ownerId', 'pairingCode', 'grantedPermissions', 'stage', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'pairingCode', 'grantedPermissions', 'stage', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.pairingCode is string
+        && data.pairingCode.size() >= 4
+        && data.pairingCode.size() <= 16
+        && data.pairingCode.matches('^[A-Z0-9]{4,16}$')
+        && isAllowedPermissionList(data.grantedPermissions)
+        && data.stage is string
+        && (data.stage == 'permissions' || (data.stage == 'locked' && data.grantedPermissions.size() == 6))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /devices/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isValidId(userId)
+        && isVerifiedUser()
+        && isOwner(userId)
+        && isValidDeviceSetup(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && isVerifiedUser()
+        && isOwner(userId)
+        && existing().stage != 'locked'
+        && isValidDeviceSetup(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().pairingCode == existing().pairingCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().grantedPermissions.hasAll(existing().grantedPermissions)
+        && (
+          (incoming().diff(existing()).affectedKeys().hasOnly(['grantedPermissions', 'updatedAt']) && incoming().stage == 'permissions')
+          || (incoming().diff(existing()).affectedKeys().hasOnly(['grantedPermissions', 'stage', 'updatedAt']) && incoming().stage == 'locked')
+        );
+
+      allow delete: if false;
+    }
+  }
+}
