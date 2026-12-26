@@ -93,20 +93,33 @@ jobs:
 
       - name: Verify generated Firebase resources
         run: |
-          GENERATED_VALUES="android/app/build/generated/res/google-services/debug/values/values.xml"
-          if [ ! -f "$GENERATED_VALUES" ]; then
-            echo "::error::Generated Google Services values.xml not found at $GENERATED_VALUES"
-            exit 1
-          fi
           python3 - <<'PY'
-          import sys, xml.etree.ElementTree as ET
-          tree = ET.parse("android/app/build/generated/res/google-services/debug/values/values.xml")
-          strings = {el.attrib.get("name"): (el.text or "").strip() for el in tree.getroot().findall("string")}
+          import pathlib, sys, xml.etree.ElementTree as ET
+
+          gen_res = pathlib.Path("android/app/build/generated/res")
+          xml_files = sorted(gen_res.rglob("values.xml")) if gen_res.exists() else []
+          if not xml_files:
+              print("::error::No generated values.xml found under android/app/build/generated/res", file=sys.stderr)
+              gen_root = pathlib.Path("android/app/build/generated")
+              if gen_root.exists():
+                  for p in sorted(gen_root.rglob("*")):
+                      print("  found:", p, file=sys.stderr)
+              sys.exit(1)
+
+          strings = {}
+          for xml_path in xml_files:
+              tree = ET.parse(xml_path)
+              for el in tree.getroot().findall("string"):
+                  name = el.attrib.get("name")
+                  if name:
+                      strings[name] = (el.text or "").strip()
+
           for key in ("google_app_id", "default_web_client_id"):
               if not strings.get(key):
                   print(f"::error::Missing or empty generated Firebase resource: {key}", file=sys.stderr)
                   sys.exit(1)
-          print("Verified generated Firebase resources: google_app_id and default_web_client_id")
+
+          print(f"Verified generated Firebase resources in {[str(p) for p in xml_files]}: google_app_id and default_web_client_id")
           PY
 
       - name: Upload APK artifact
