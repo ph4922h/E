@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "918170208405",
+    "project_id": "burnished-thinker-n4flp",
+    "storage_bucket": "burnished-thinker-n4flp.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:918170208405:android:6861a156ad024b91edf39c",
+        "android_client_info": {
+          "package_name": "br.familia.e"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "918170208405-icqq925gkh8jin6ndotmo8n7ppcgu8ve.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBAGTl_tUEdVYkGXdm_jJhT0qbkcRYgrig"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "918170208405-icqq925gkh8jin6ndotmo8n7ppcgu8ve.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
