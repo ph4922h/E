@@ -28,7 +28,6 @@ import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
 import org.webrtc.Camera2Capturer
 import org.webrtc.Camera2Enumerator
-import org.webrtc.CameraCapturer
 import org.webrtc.CameraEnumerationAndroid
 import org.webrtc.CameraVideoCapturer
 import org.webrtc.DataChannel
@@ -574,9 +573,10 @@ class HeWebRtcManager(
         }
 
         return try {
-            val stateLockField = CameraCapturer::class.java.getDeclaredField("stateLock")
+            val cameraCapturerClass = Class.forName("org.webrtc.CameraCapturer")
+            val stateLockField = cameraCapturerClass.getDeclaredField("stateLock")
                 .apply { isAccessible = true }
-            val currentSessionField = CameraCapturer::class.java.getDeclaredField("currentSession")
+            val currentSessionField = cameraCapturerClass.getDeclaredField("currentSession")
                 .apply { isAccessible = true }
             val lock = stateLockField.get(capturer) ?: return Result.failure(IllegalStateException("no_flash"))
 
