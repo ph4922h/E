@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -73,6 +74,7 @@ class MainActivity : ComponentActivity() {
     private var grantedPermissions by mutableStateOf<Set<DevicePermission>>(emptySet())
     private var pendingRuntimePermission: DevicePermission? = null
     private var showLocationRationaleDialog by mutableStateOf(false)
+    private var showScreenCaptureRationaleDialog by mutableStateOf(false)
 
     private val googleSignInLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -331,6 +333,77 @@ class MainActivity : ComponentActivity() {
                             }
                         )
                     }
+
+                    if (showScreenCaptureRationaleDialog) {
+                        AlertDialog(
+                            onDismissRequest = { showScreenCaptureRationaleDialog = false },
+                            containerColor = HeColors.Card,
+                            titleContentColor = HeColors.TextPrimary,
+                            textContentColor = HeColors.TextMuted,
+                            shape = RoundedCornerShape(20.dp),
+                            title = {
+                                Text(
+                                    text = "Transmissão da tela inteira",
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = HeColors.TextPrimary
+                                )
+                            },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text(
+                                        text = "Para que a transmissão funcione perfeitamente, o aplicativo precisa capturar o dispositivo por completo.",
+                                        fontSize = 14.sp,
+                                        color = HeColors.TextPrimary,
+                                        lineHeight = 20.sp
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(HeColors.ControlBg)
+                                            .border(1.dp, HeColors.ControlBorder, RoundedCornerShape(12.dp))
+                                            .padding(12.dp)
+                                    ) {
+                                        Text(
+                                            text = "Atenção na próxima tela do Android:\nNo campo 'Escopo', certifique-se de escolher:\n👉 'Compartilhar a tela inteira'\n(Não selecione 'um único app')",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = HeColors.AccentBlue,
+                                            lineHeight = 18.sp
+                                        )
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                Button(
+                                    onClick = {
+                                        showScreenCaptureRationaleDialog = false
+                                        launchScreenCaptureIntent()
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = HeColors.AccentBlue,
+                                        contentColor = HeColors.AccentBlueText
+                                    ),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text("Entendi, continuar", fontWeight = FontWeight.SemiBold)
+                                }
+                            },
+                            dismissButton = {
+                                Button(
+                                    onClick = { showScreenCaptureRationaleDialog = false },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = HeColors.ControlBg,
+                                        contentColor = HeColors.TextPrimary
+                                    ),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text("Agora não")
+                                }
+                            }
+                        )
+                    }
                 }
                 AppStage.ONBOARDING -> OnboardingScreen(
                     isSignedIn = isSignedIn,
@@ -487,8 +560,7 @@ class MainActivity : ComponentActivity() {
     private fun requestOrRedirectPermission(permission: DevicePermission) {
         when (permission) {
             DevicePermission.SCREEN -> {
-                val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                screenCaptureLauncher.launch(manager.createScreenCaptureIntent())
+                showScreenCaptureRationaleDialog = true
             }
             DevicePermission.CAMERA -> {
                 if (hasPermission(Manifest.permission.CAMERA)) {
@@ -587,6 +659,16 @@ class MainActivity : ComponentActivity() {
     private fun isIgnoringBatteryOptimizations(): Boolean {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun launchScreenCaptureIntent() {
+        val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val config = MediaProjectionConfig.createConfigForDefaultDisplay()
+            screenCaptureLauncher.launch(manager.createScreenCaptureIntent(config))
+        } else {
+            screenCaptureLauncher.launch(manager.createScreenCaptureIntent())
+        }
     }
 
     private fun requestBackgroundLocationOrSettings() {

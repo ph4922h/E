@@ -18,7 +18,7 @@ export interface PermissionTargetConfig {
 export const PERMISSION_TARGETS: Record<PermissionId, PermissionTargetConfig> = {
   screen: {
     androidAction: 'android.media.projection.ACTION_MEDIA_PROJECTION',
-    settingLabel: 'Permitir transmissão de tela',
+    settingLabel: 'Permitir transmissão da tela inteira',
   },
   camera: {
     androidAction: 'android.settings.APPLICATION_DETAILS_SETTINGS',
