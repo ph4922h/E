@@ -333,14 +333,12 @@ object HeSessionCoordinator {
         if (isIncomingRing) {
             activeCallSignal = signal
             _uiState.update { it.copy(incomingCallRequest = signal) }
-            if (!appInForeground) {
+            if (!appInForeground && signal.type == HeProtocol.TYPE_VIDEO_CALL) {
                 val sender = _uiState.value.hostName.ifBlank { "H" }
-                val label = if (signal.type == HeProtocol.TYPE_VIDEO_CALL) {
-                    "Pedido de câmera e microfone"
-                } else {
-                    "Pedido de microfone"
-                }
-                postIncomingNotification(label, "$sender está aguardando sua autorização.")
+                postIncomingNotification(
+                    "Chamada de vídeo de $sender",
+                    "Toque para responder."
+                )
             }
         }
     }
@@ -478,17 +476,13 @@ object HeSessionCoordinator {
             return
         }
 
-        // H solicitou a tela
+        // H solicitou a tela (sem notificação adicional própria; o consentimento usa o fluxo explícito)
         if (signal.type == HeProtocol.TYPE_SCREEN_SHARE &&
             signal.status == HeProtocol.SIGNAL_STATUS_RINGING &&
             signal.toUid == myUid
         ) {
             pendingScreenRequestSignal = signal
             _uiState.update { it.copy(incomingScreenRequest = signal) }
-            if (!appInForeground) {
-                val sender = _uiState.value.hostName.ifBlank { "H" }
-                postIncomingNotification("Pedido de transmissão de tela", "$sender aguarda sua autorização.")
-            }
             return
         }
 
@@ -641,13 +635,12 @@ object HeSessionCoordinator {
 
     private fun ensureIncomingChannel() {
         val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (nm.getNotificationChannel(INCOMING_CHANNEL_ID) != null) return
         val channel = NotificationChannel(
             INCOMING_CHANNEL_ID,
-            "Solicitações de H",
+            "Mensagens e chamadas de vídeo de H",
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "Avisos de mensagens, chamadas e pedidos de tela vindos de H."
+            description = "Avisos apenas quando H enviar uma mensagem ou iniciar uma chamada de vídeo."
         }
         nm.createNotificationChannel(channel)
     }
@@ -676,10 +669,8 @@ object HeSessionCoordinator {
 
     private fun cancelIncomingNotificationIfIdle() {
         val state = _uiState.value
-        if (state.incomingMessage == null &&
-            state.incomingCallRequest == null &&
-            state.incomingScreenRequest == null
-        ) {
+        val hasVideoCallRequest = state.incomingCallRequest?.type == HeProtocol.TYPE_VIDEO_CALL
+        if (state.incomingMessage == null && !hasVideoCallRequest) {
             cancelIncomingNotification()
         }
     }
