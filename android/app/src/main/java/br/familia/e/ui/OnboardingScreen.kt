@@ -156,7 +156,9 @@ fun OnboardingScreen(
                         BasicTextField(
                             value = code,
                             onValueChange = { raw ->
-                                code = raw.uppercase().filter { it.isLetterOrDigit() }.take(16)
+                                code = raw.uppercase()
+                                    .filter { it.isLetterOrDigit() || it == '_' || it == '-' }
+                                    .take(32)
                                 localError = null
                                 onCodeChanged()
                             },
@@ -187,8 +189,8 @@ fun OnboardingScreen(
 
                     Button(
                         onClick = {
-                            if (code.length < 4) {
-                                localError = "Código inválido."
+                            if (code.length < 6) {
+                                localError = "Código inválido (mínimo 6 caracteres)."
                             } else {
                                 localError = null
                                 onCodeSubmit(code)

@@ -1,0 +1,691 @@
+package br.familia.e
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import br.familia.e.data.DeviceStateStore
+import br.familia.e.data.HeProtocol
+import br.familia.e.data.PeerConnPhase
+import br.familia.e.data.RoomRepository
+import br.familia.e.data.RoomState
+import br.familia.e.data.SignalDoc
+import br.familia.e.service.CallForegroundService
+import br.familia.e.service.ScreenCaptureForegroundService
+import br.familia.e.telemetry.TelemetryReporter
+import br.familia.e.webrtc.HeWebRtcManager
+import br.familia.e.webrtc.WebRtcConfig
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.firestore.ListenerRegistration
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import org.webrtc.EglBase
+import org.webrtc.VideoTrack
+
+data class SessionUiState(
+    val isPaired: Boolean = false,
+    val roomCode: String = "",
+    val hostUid: String = "",
+    val hostName: String = "H",
+    val incomingMessage: SignalDoc? = null,
+    val incomingCallRequest: SignalDoc? = null,
+    val incomingScreenRequest: SignalDoc? = null,
+    val activeCallType: String? = null,
+    val activeCallTwoWay: Boolean = false,
+    val callPhase: PeerConnPhase = PeerConnPhase.IDLE,
+    val screenActive: Boolean = false,
+    val screenPhase: PeerConnPhase = PeerConnPhase.IDLE,
+    val remoteVideoTrack: VideoTrack? = null,
+    val torchEnabled: Boolean = false,
+    val cameraFacing: String = "back",
+    val statusNotice: String? = null,
+    val unpairEventSeq: Long = 0L
+)
+
+/**
+ * Coordenador central de sessão H <-> E (escopo de processo).
+ * Mantém listeners do Firestore, WebRTC nativo, ForegroundServices e telemetria
+ * sincronizados independentemente da tela atual (Onboarding, Permissões ou LockedScreen).
+ */
+object HeSessionCoordinator {
+    private const val TAG = "HeCoordinator"
+    private const val INCOMING_CHANNEL_ID = "he_incoming_request_channel"
+    private const val INCOMING_NOTIF_ID = 4201
+
+    private val _uiState = MutableStateFlow(SessionUiState())
+    val uiState: StateFlow<SessionUiState> = _uiState.asStateFlow()
+
+    @Volatile
+    private var appInForeground: Boolean = false
+
+    @Volatile
+    private var initialized = false
+    private lateinit var appContext: Context
+    private lateinit var store: DeviceStateStore
+    private lateinit var roomRepository: RoomRepository
+    private lateinit var webRtcManager: HeWebRtcManager
+    private lateinit var telemetryReporter: TelemetryReporter
+
+    private var activeRoomCode: String? = null
+    private var activeUserUid: String? = null
+    private var roomListener: ListenerRegistration? = null
+    private var messageListener: ListenerRegistration? = null
+    private var callListener: ListenerRegistration? = null
+    private var screenListener: ListenerRegistration? = null
+
+    private var activeCallSignal: SignalDoc? = null
+    private var activeScreenSignal: SignalDoc? = null
+    private var pendingScreenRequestSignal: SignalDoc? = null
+
+    @Synchronized
+    fun ensureInitialized(context: Context) {
+        if (initialized) return
+        appContext = context.applicationContext
+        store = DeviceStateStore(appContext)
+        roomRepository = RoomRepository()
+        webRtcManager = HeWebRtcManager(appContext, roomRepository)
+        telemetryReporter = TelemetryReporter(appContext, roomRepository)
+        ensureIncomingChannel()
+        initialized = true
+    }
+
+    fun getEglBaseContext(context: Context): EglBase.Context {
+        ensureInitialized(context)
+        return webRtcManager.getEglBaseContext()
+    }
+
+    fun setAppForeground(inForeground: Boolean) {
+        appInForeground = inForeground
+        if (inForeground && initialized) {
+            cancelIncomingNotification()
+        }
+    }
+
+    fun clearStatusNotice() {
+        _uiState.update { it.copy(statusNotice = null) }
+    }
+
+    fun onPermissionsChanged() {
+        if (!initialized) return
+        telemetryReporter.onPermissionsChanged()
+    }
+
+    @Synchronized
+    fun startSession(context: Context, roomCode: String, user: FirebaseUser) {
+        ensureInitialized(context)
+        val normalized = roomRepository.normalizeRoomCode(roomCode)
+        if (normalized.isBlank()) return
+
+        if (activeRoomCode == normalized && activeUserUid == user.uid && roomListener != null) {
+            telemetryReporter.publishNow()
+            return
+        }
+
+        detachListeners()
+        activeRoomCode = normalized
+        activeUserUid = user.uid
+
+        _uiState.update {
+            it.copy(
+                isPaired = true,
+                roomCode = normalized,
+                hostUid = store.getHostUid(),
+                hostName = store.getHostName(),
+                statusNotice = null
+            )
+        }
+
+        telemetryReporter.start(normalized, user.uid)
+
+        // 1. Listener da sala (pareamento / desvinculação iniciada por H)
+        roomListener = roomRepository.subscribeRoom(
+            roomCode = normalized,
+            onRoom = { room -> handleRoomUpdate(room, user.uid) },
+            onError = { err ->
+                Log.w(TAG, "Room listener error: ${err.message}")
+            }
+        )
+
+        // 2. Listener de mensagens na tela (signals/message)
+        messageListener = roomRepository.subscribeSignal(
+            roomCode = normalized,
+            channel = HeProtocol.SIGNAL_MESSAGE,
+            onSignal = { signal -> handleMessageSignal(signal, user.uid) }
+        )
+
+        // 3. Listener de microfone e câmera (signals/call)
+        callListener = roomRepository.subscribeSignal(
+            roomCode = normalized,
+            channel = HeProtocol.SIGNAL_CALL,
+            onSignal = { signal -> handleCallSignal(signal, user.uid) }
+        )
+
+        // 4. Listener de transmissão de tela (signals/screen)
+        screenListener = roomRepository.subscribeSignal(
+            roomCode = normalized,
+            channel = HeProtocol.SIGNAL_SCREEN,
+            onSignal = { signal -> handleScreenSignal(signal, user.uid) }
+        )
+    }
+
+    @Synchronized
+    fun stopAllAndDetach(context: Context) {
+        ensureInitialized(context)
+        stopCallInternal(notifyRemote = false)
+        stopScreenInternal(notifyRemote = false)
+        detachListeners()
+        telemetryReporter.stop()
+        cancelIncomingNotification()
+        activeRoomCode = null
+        activeUserUid = null
+        _uiState.update {
+            SessionUiState(unpairEventSeq = it.unpairEventSeq)
+        }
+    }
+
+    fun unpairFromE(context: Context, user: FirebaseUser, onComplete: () -> Unit) {
+        ensureInitialized(context)
+        val roomCode = activeRoomCode ?: store.getRoomId()
+
+        stopCallInternal(notifyRemote = false)
+        stopScreenInternal(notifyRemote = false)
+        detachListeners()
+        telemetryReporter.stop()
+        cancelIncomingNotification()
+
+        val finalizeLocal = {
+            store.clearPairing()
+            activeRoomCode = null
+            activeUserUid = null
+            _uiState.update {
+                SessionUiState(unpairEventSeq = it.unpairEventSeq)
+            }
+            onComplete()
+        }
+
+        if (roomCode.isNotBlank()) {
+            roomRepository.unpairFromRoomCleanly(roomCode, user) {
+                finalizeLocal()
+            }
+        } else {
+            roomRepository.unpairProfile(true, user) {
+                finalizeLocal()
+            }
+        }
+    }
+
+    private fun detachListeners() {
+        roomListener?.remove()
+        roomListener = null
+        messageListener?.remove()
+        messageListener = null
+        callListener?.remove()
+        callListener = null
+        screenListener?.remove()
+        screenListener = null
+    }
+
+    // =========================================================================
+    // 1. Sala / Desvinculação remota
+    // =========================================================================
+
+    private fun handleRoomUpdate(room: RoomState?, myUid: String) {
+        val isInvalidated = room == null ||
+            room.guestUid == null ||
+            room.guestUid != myUid ||
+            room.status == HeProtocol.STATUS_WAITING
+
+        if (isInvalidated) {
+            Log.i(TAG, "Room invalidated/unpaired remotely; cleaning up media and returning to onboarding")
+            stopCallInternal(notifyRemote = false)
+            stopScreenInternal(notifyRemote = false)
+            detachListeners()
+            telemetryReporter.stop()
+            cancelIncomingNotification()
+            store.clearPairing()
+            activeRoomCode = null
+            activeUserUid = null
+            _uiState.update {
+                SessionUiState(
+                    statusNotice = "O vínculo com H foi encerrado.",
+                    unpairEventSeq = it.unpairEventSeq + 1L
+                )
+            }
+            return
+        }
+
+        store.setHostUid(room.hostUid)
+        store.setHostName(room.hostName)
+        _uiState.update {
+            it.copy(
+                isPaired = true,
+                hostUid = room.hostUid,
+                hostName = room.hostName
+            )
+        }
+    }
+
+    // =========================================================================
+    // 2. Mensagens na tela (signals/message)
+    // =========================================================================
+
+    private fun handleMessageSignal(signal: SignalDoc?, myUid: String) {
+        val text = signal?.messageText
+        val shouldShow = signal != null &&
+            signal.type == HeProtocol.TYPE_SCREEN_MESSAGE &&
+            signal.status == HeProtocol.SIGNAL_STATUS_RINGING &&
+            signal.toUid == myUid &&
+            !text.isNullOrBlank()
+
+        if (shouldShow && text != null) {
+            _uiState.update { it.copy(incomingMessage = signal) }
+            if (!appInForeground) {
+                val sender = _uiState.value.hostName.ifBlank { "H" }
+                postIncomingNotification("Mensagem de $sender", text.take(100))
+            }
+        } else {
+            _uiState.update { it.copy(incomingMessage = null) }
+            cancelIncomingNotificationIfIdle()
+        }
+    }
+
+    fun acknowledgeMessage(context: Context) {
+        ensureInitialized(context)
+        val roomCode = activeRoomCode ?: return
+        val msg = _uiState.value.incomingMessage ?: return
+        _uiState.update { it.copy(incomingMessage = null) }
+        cancelIncomingNotificationIfIdle()
+
+        roomRepository.writeSignal(
+            roomCode = roomCode,
+            channel = HeProtocol.SIGNAL_MESSAGE,
+            signal = msg.copy(status = HeProtocol.SIGNAL_STATUS_ENDED)
+        )
+    }
+
+    // =========================================================================
+    // 3. Microfone e Câmera (signals/call)
+    // =========================================================================
+
+    private fun handleCallSignal(signal: SignalDoc?, myUid: String) {
+        if (signal == null ||
+            signal.status == HeProtocol.SIGNAL_STATUS_ENDED ||
+            signal.status == HeProtocol.SIGNAL_STATUS_REJECTED ||
+            signal.status == HeProtocol.SIGNAL_STATUS_IDLE
+        ) {
+            activeCallSignal = null
+            stopCallInternal(notifyRemote = false)
+            _uiState.update { it.copy(incomingCallRequest = null) }
+            cancelIncomingNotificationIfIdle()
+            return
+        }
+
+        val isIncomingRing = signal.status == HeProtocol.SIGNAL_STATUS_RINGING &&
+            signal.toUid == myUid &&
+            (signal.type == HeProtocol.TYPE_AUDIO_CALL || signal.type == HeProtocol.TYPE_VIDEO_CALL) &&
+            !signal.offerSdp.isNullOrBlank()
+
+        if (isIncomingRing) {
+            activeCallSignal = signal
+            _uiState.update { it.copy(incomingCallRequest = signal) }
+            if (!appInForeground) {
+                val sender = _uiState.value.hostName.ifBlank { "H" }
+                val label = if (signal.type == HeProtocol.TYPE_VIDEO_CALL) {
+                    "Pedido de câmera e microfone"
+                } else {
+                    "Pedido de microfone"
+                }
+                postIncomingNotification(label, "$sender está aguardando sua autorização.")
+            }
+        }
+    }
+
+    fun rejectIncomingCall(context: Context) {
+        ensureInitialized(context)
+        val roomCode = activeRoomCode ?: return
+        val req = _uiState.value.incomingCallRequest ?: activeCallSignal ?: return
+        activeCallSignal = null
+        _uiState.update { it.copy(incomingCallRequest = null) }
+        cancelIncomingNotificationIfIdle()
+
+        roomRepository.writeSignal(
+            roomCode = roomCode,
+            channel = HeProtocol.SIGNAL_CALL,
+            signal = req.copy(
+                status = HeProtocol.SIGNAL_STATUS_REJECTED,
+                answerSdp = null
+            )
+        )
+    }
+
+    /**
+     * Chamado somente APÓS consentimento explícito do usuário E permissões runtime concedidas.
+     */
+    fun acceptIncomingCallWithPermissions(context: Context) {
+        ensureInitialized(context)
+        val roomCode = activeRoomCode ?: return
+        val myUid = activeUserUid ?: return
+        val req = _uiState.value.incomingCallRequest ?: activeCallSignal ?: return
+
+        activeCallSignal = req
+        val isVideo = req.type == HeProtocol.TYPE_VIDEO_CALL
+        val isTwoWay = WebRtcConfig.offerIsTwoWay(req.offerSdp)
+
+        _uiState.update {
+            it.copy(
+                incomingCallRequest = null,
+                activeCallType = req.type,
+                activeCallTwoWay = isTwoWay,
+                callPhase = PeerConnPhase.CONNECTING,
+                remoteVideoTrack = null,
+                torchEnabled = false,
+                statusNotice = null
+            )
+        }
+        cancelIncomingNotificationIfIdle()
+
+        // Inicia ForegroundService apropriado antes da captura
+        CallForegroundService.start(appContext, includeCamera = isVideo)
+        telemetryReporter.updateMediaFlags(
+            camera = isVideo,
+            mic = true,
+            screen = _uiState.value.screenActive
+        )
+
+        webRtcManager.acceptIncomingCall(
+            roomCode = roomCode,
+            myUid = myUid,
+            signal = req,
+            onPhaseChanged = { phase ->
+                _uiState.update { it.copy(callPhase = phase) }
+            },
+            onRemoteVideoTrack = { track ->
+                _uiState.update { it.copy(remoteVideoTrack = track) }
+            },
+            onControlStateChanged = { torch, facing ->
+                _uiState.update { it.copy(torchEnabled = torch, cameraFacing = facing) }
+            },
+            onFailed = { message ->
+                _uiState.update { it.copy(statusNotice = message) }
+                stopCallInternal(notifyRemote = true)
+            }
+        )
+    }
+
+    fun stopCallFromUser(context: Context) {
+        ensureInitialized(context)
+        stopCallInternal(notifyRemote = true)
+    }
+
+    private fun stopCallInternal(notifyRemote: Boolean) {
+        val prevSignal = activeCallSignal
+        val wasActive = _uiState.value.activeCallType != null || CallForegroundService.isRunning
+        activeCallSignal = null
+
+        webRtcManager.stopCall()
+        CallForegroundService.stop(appContext)
+
+        _uiState.update {
+            it.copy(
+                activeCallType = null,
+                activeCallTwoWay = false,
+                callPhase = PeerConnPhase.IDLE,
+                remoteVideoTrack = null,
+                torchEnabled = false
+            )
+        }
+
+        if (initialized) {
+            telemetryReporter.updateMediaFlags(
+                camera = false,
+                mic = false,
+                screen = _uiState.value.screenActive
+            )
+        }
+
+        if (notifyRemote && wasActive && prevSignal != null) {
+            val roomCode = activeRoomCode ?: return
+            roomRepository.writeSignal(
+                roomCode = roomCode,
+                channel = HeProtocol.SIGNAL_CALL,
+                signal = prevSignal.copy(
+                    status = HeProtocol.SIGNAL_STATUS_ENDED
+                )
+            )
+        }
+    }
+
+    // =========================================================================
+    // 4. Transmissão de tela (signals/screen) — E cria offerSdp com papéis invertidos
+    // =========================================================================
+
+    private fun handleScreenSignal(signal: SignalDoc?, myUid: String) {
+        if (signal == null ||
+            signal.status == HeProtocol.SIGNAL_STATUS_ENDED ||
+            signal.status == HeProtocol.SIGNAL_STATUS_REJECTED ||
+            signal.status == HeProtocol.SIGNAL_STATUS_IDLE
+        ) {
+            pendingScreenRequestSignal = null
+            activeScreenSignal = null
+            stopScreenInternal(notifyRemote = false)
+            _uiState.update { it.copy(incomingScreenRequest = null) }
+            cancelIncomingNotificationIfIdle()
+            return
+        }
+
+        // H solicitou a tela
+        if (signal.type == HeProtocol.TYPE_SCREEN_SHARE &&
+            signal.status == HeProtocol.SIGNAL_STATUS_RINGING &&
+            signal.toUid == myUid
+        ) {
+            pendingScreenRequestSignal = signal
+            _uiState.update { it.copy(incomingScreenRequest = signal) }
+            if (!appInForeground) {
+                val sender = _uiState.value.hostName.ifBlank { "H" }
+                postIncomingNotification("Pedido de transmissão de tela", "$sender aguarda sua autorização.")
+            }
+            return
+        }
+
+        // H respondeu com answerSdp para a oferta criada por E (fromUid == E_UID)
+        val answerSdp = signal.answerSdp
+        if (signal.type == HeProtocol.TYPE_SCREEN_SHARE &&
+            signal.status == HeProtocol.SIGNAL_STATUS_ACCEPTED &&
+            signal.fromUid == myUid &&
+            !answerSdp.isNullOrBlank()
+        ) {
+            activeScreenSignal = signal
+            webRtcManager.applyScreenAnswer(answerSdp) { err ->
+                _uiState.update { it.copy(statusNotice = err) }
+                stopScreenInternal(notifyRemote = true)
+            }
+        }
+    }
+
+    fun rejectIncomingScreen(context: Context) {
+        ensureInitialized(context)
+        val roomCode = activeRoomCode ?: return
+        val req = _uiState.value.incomingScreenRequest ?: pendingScreenRequestSignal ?: return
+        pendingScreenRequestSignal = null
+        activeScreenSignal = null
+        _uiState.update { it.copy(incomingScreenRequest = null) }
+        cancelIncomingNotificationIfIdle()
+
+        roomRepository.writeSignal(
+            roomCode = roomCode,
+            channel = HeProtocol.SIGNAL_SCREEN,
+            signal = req.copy(status = HeProtocol.SIGNAL_STATUS_REJECTED)
+        )
+    }
+
+    fun clearIncomingScreenPromptOnly() {
+        _uiState.update { it.copy(incomingScreenRequest = null) }
+        cancelIncomingNotificationIfIdle()
+    }
+
+    /**
+     * Inicia a transmissão de tela somente APÓS novo MediaProjection RESULT_OK do Android.
+     * Nunca reutiliza permissão salva em SharedPreferences.
+     */
+    fun startScreenShareWithProjection(context: Context, projectionData: Intent) {
+        ensureInitialized(context)
+        val roomCode = activeRoomCode ?: return
+        val myUid = activeUserUid ?: return
+        val req = pendingScreenRequestSignal ?: _uiState.value.incomingScreenRequest
+        val peerUid = req?.fromUid?.takeIf { it.isNotBlank() && it != myUid }
+            ?: _uiState.value.hostUid.takeIf { it.isNotBlank() && it != myUid }
+            ?: return
+
+        pendingScreenRequestSignal = null
+        activeScreenSignal = SignalDoc(
+            type = HeProtocol.TYPE_SCREEN_SHARE,
+            status = HeProtocol.SIGNAL_STATUS_ACCEPTED,
+            fromUid = myUid,
+            toUid = peerUid
+        )
+        _uiState.update {
+            it.copy(
+                incomingScreenRequest = null,
+                screenActive = true,
+                screenPhase = PeerConnPhase.CONNECTING,
+                statusNotice = null
+            )
+        }
+        cancelIncomingNotificationIfIdle()
+
+        // Android 14/15: iniciar ForegroundService mediaProjection ANTES de getMediaProjection()
+        ScreenCaptureForegroundService.startAndAwait(appContext) { ready ->
+            if (!ready) {
+                _uiState.update {
+                    it.copy(
+                        screenActive = false,
+                        screenPhase = PeerConnPhase.FAILED,
+                        statusNotice = "Não foi possível iniciar o serviço de transmissão de tela."
+                    )
+                }
+                stopScreenInternal(notifyRemote = true)
+                return@startAndAwait
+            }
+
+            telemetryReporter.updateMediaFlags(
+                camera = _uiState.value.activeCallType == HeProtocol.TYPE_VIDEO_CALL,
+                mic = _uiState.value.activeCallType != null,
+                screen = true
+            )
+
+            webRtcManager.startScreenShareOffer(
+                roomCode = roomCode,
+                myUid = myUid,
+                peerUid = peerUid,
+                mediaProjectionData = projectionData,
+                onPhaseChanged = { phase ->
+                    _uiState.update { it.copy(screenPhase = phase) }
+                },
+                onProjectionStoppedBySystem = {
+                    stopScreenInternal(notifyRemote = true)
+                },
+                onFailed = { message ->
+                    _uiState.update { it.copy(statusNotice = message) }
+                    stopScreenInternal(notifyRemote = true)
+                }
+            )
+        }
+    }
+
+    fun stopScreenFromUser(context: Context) {
+        ensureInitialized(context)
+        stopScreenInternal(notifyRemote = true)
+    }
+
+    private fun stopScreenInternal(notifyRemote: Boolean) {
+        val prev = activeScreenSignal
+        val wasActive = _uiState.value.screenActive || ScreenCaptureForegroundService.isRunning
+        activeScreenSignal = null
+
+        webRtcManager.stopScreenShare()
+        ScreenCaptureForegroundService.stop(appContext)
+
+        _uiState.update {
+            it.copy(
+                screenActive = false,
+                screenPhase = PeerConnPhase.IDLE
+            )
+        }
+
+        if (initialized) {
+            telemetryReporter.updateMediaFlags(
+                camera = _uiState.value.activeCallType == HeProtocol.TYPE_VIDEO_CALL,
+                mic = _uiState.value.activeCallType != null,
+                screen = false
+            )
+        }
+
+        if (notifyRemote && wasActive && prev != null) {
+            val roomCode = activeRoomCode ?: return
+            roomRepository.writeSignal(
+                roomCode = roomCode,
+                channel = HeProtocol.SIGNAL_SCREEN,
+                signal = prev.copy(status = HeProtocol.SIGNAL_STATUS_ENDED)
+            )
+        }
+    }
+
+    // =========================================================================
+    // Notificações de solicitação recebida em segundo plano
+    // =========================================================================
+
+    private fun ensureIncomingChannel() {
+        val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (nm.getNotificationChannel(INCOMING_CHANNEL_ID) != null) return
+        val channel = NotificationChannel(
+            INCOMING_CHANNEL_ID,
+            "Solicitações de H",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Avisos de mensagens, chamadas e pedidos de tela vindos de H."
+        }
+        nm.createNotificationChannel(channel)
+    }
+
+    private fun postIncomingNotification(title: String, body: String) {
+        val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val openIntent = Intent(appContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pending = PendingIntent.getActivity(
+            appContext,
+            301,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(appContext, INCOMING_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(pending)
+            .build()
+        runCatching { nm.notify(INCOMING_NOTIF_ID, notification) }
+    }
+
+    private fun cancelIncomingNotificationIfIdle() {
+        val state = _uiState.value
+        if (state.incomingMessage == null &&
+            state.incomingCallRequest == null &&
+            state.incomingScreenRequest == null
+        ) {
+            cancelIncomingNotification()
+        }
+    }
+
+    private fun cancelIncomingNotification() {
+        val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        runCatching { nm.cancel(INCOMING_NOTIF_ID) }
+    }
+}

@@ -2,20 +2,35 @@ package br.familia.e.data
 
 import android.util.Log
 import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.firestore.DocumentChange
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.ListenerRegistration
+import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.WriteBatch
+import java.util.concurrent.atomic.AtomicInteger
 
 class RoomRepository {
     private fun firestore(): FirebaseFirestore =
         FirebaseFirestore.getInstance(H_FIRESTORE_DATABASE_ID)
 
     private fun resolveDisplayName(user: FirebaseUser): String {
-        return user.displayName
+        val raw = user.displayName
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: user.email?.substringBefore("@")?.trim()?.takeIf { it.isNotEmpty() }
-            ?: ROLE_E
+            ?: HeProtocol.ROLE_E
+        return raw.take(HeProtocol.MAX_DISPLAY_NAME_LENGTH).ifEmpty { HeProtocol.ROLE_E }
+    }
+
+    fun normalizeRoomCode(rawCode: String): String {
+        return rawCode.trim().uppercase().filter { it.isLetterOrDigit() || it == '_' || it == '-' }
+    }
+
+    private fun isValidRoomCode(code: String): Boolean {
+        return code.length in HeProtocol.MIN_ROOM_CODE_LENGTH..HeProtocol.MAX_ROOM_CODE_LENGTH &&
+            ROOM_CODE_REGEX.matches(code)
     }
 
     fun upsertUserProfile(
@@ -32,7 +47,7 @@ class RoomRepository {
         val db = firestore()
         val userRef = db.collection("users").document(user.uid)
         val displayName = resolveDisplayName(user)
-        val normalizedRoomId = roomId?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedRoomId = roomId?.trim()?.takeIf { it.isNotEmpty() && isValidRoomCode(it) }
 
         userRef.get()
             .addOnSuccessListener { snap ->
@@ -40,7 +55,7 @@ class RoomRepository {
                     val payload = hashMapOf<String, Any>(
                         "uid" to user.uid,
                         "displayName" to displayName,
-                        "role" to ROLE_E,
+                        "role" to HeProtocol.ROLE_E,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                     if (normalizedRoomId != null) {
@@ -67,8 +82,8 @@ class RoomRepository {
                 if (currentDisplayName != displayName) {
                     updates["displayName"] = displayName
                 }
-                if (currentRole != ROLE_E) {
-                    updates["role"] = ROLE_E
+                if (currentRole != HeProtocol.ROLE_E) {
+                    updates["role"] = HeProtocol.ROLE_E
                 }
                 if (normalizedRoomId != null && currentRoomId != normalizedRoomId) {
                     updates["roomId"] = normalizedRoomId
@@ -82,7 +97,7 @@ class RoomRepository {
                 updates["updatedAt"] = FieldValue.serverTimestamp()
                 userRef.update(updates)
                     .addOnSuccessListener {
-                        Log.i(TAG, "Updated divergent fields on users/${user.uid}: ${updates.keys}")
+                        Log.i(TAG, "Updated users/${user.uid}: ${updates.keys}")
                         onComplete?.invoke(Result.success(Unit))
                     }
                     .addOnFailureListener { e ->
@@ -122,21 +137,16 @@ class RoomRepository {
                     return@addOnSuccessListener
                 }
 
-                val updates = hashMapOf<String, Any?>(
-                    "roomId" to null,
-                    "updatedAt" to FieldValue.serverTimestamp()
+                userRef.update(
+                    "roomId", null,
+                    "updatedAt", FieldValue.serverTimestamp()
                 )
-
-                userRef.update(updates)
                     .addOnSuccessListener {
                         Log.i(TAG, "Unpaired users/${user.uid} (roomId=null)")
                         onComplete?.invoke(Result.success(Unit))
                     }
                     .addOnFailureListener { e ->
-                        Log.w(
-                            TAG,
-                            "Profile unpair update skipped/denied for users/${user.uid}: ${describeFirestoreError(e)}"
-                        )
+                        Log.w(TAG, "Profile unpair update failed: ${describeFirestoreError(e)}")
                         onComplete?.invoke(Result.failure(e))
                     }
             }
@@ -144,6 +154,62 @@ class RoomRepository {
                 Log.w(TAG, "Failed reading users/${user.uid} for unpair: ${describeFirestoreError(e)}")
                 onComplete?.invoke(Result.failure(e))
             }
+    }
+
+    /**
+     * Desvincula E seguindo exatamente a ordem exigida por firestore.rules (isRoomMember):
+     * 1. Apagar candidates de call e screen
+     * 2. Apagar signals/call, signals/screen, signals/message
+     * 3. Apagar state/telemetry
+     * 4. Atualizar rooms/{roomCode} para guestUid=null, guestName=null, status="waiting"
+     * 5. Atualizar users/{uid} para roomId=null
+     */
+    fun unpairFromRoomCleanly(
+        roomCode: String,
+        user: FirebaseUser,
+        onComplete: (Result<Unit>) -> Unit
+    ) {
+        val normalized = normalizeRoomCode(roomCode)
+        if (!isValidRoomCode(normalized)) {
+            unpairProfile(true, user) { onComplete(Result.success(Unit)) }
+            return
+        }
+
+        clearCandidates(normalized, HeProtocol.SIGNAL_CALL) {
+            clearCandidates(normalized, HeProtocol.SIGNAL_SCREEN) {
+                val roomRef = firestore().collection("rooms").document(normalized)
+                val cleanupRefs = listOf(
+                    roomRef.collection("signals").document(HeProtocol.SIGNAL_CALL),
+                    roomRef.collection("signals").document(HeProtocol.SIGNAL_SCREEN),
+                    roomRef.collection("signals").document(HeProtocol.SIGNAL_MESSAGE),
+                    roomRef.collection("state").document("telemetry")
+                )
+                val remaining = AtomicInteger(cleanupRefs.size)
+                val finishCleanup = {
+                    roomRef.update(
+                        "guestUid", null,
+                        "guestName", null,
+                        "status", HeProtocol.STATUS_WAITING,
+                        "updatedAt", FieldValue.serverTimestamp()
+                    )
+                        .addOnCompleteListener { roomTask ->
+                            if (!roomTask.isSuccessful) {
+                                Log.w(TAG, "Room reset skipped/failed: ${roomTask.exception?.message}")
+                            }
+                            unpairProfile(true, user) { profileRes ->
+                                onComplete(profileRes)
+                            }
+                        }
+                }
+                cleanupRefs.forEach { ref ->
+                    ref.delete().addOnCompleteListener {
+                        if (remaining.decrementAndGet() == 0) {
+                            finishCleanup()
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fun pairWithRoom(
@@ -157,9 +223,9 @@ class RoomRepository {
             return
         }
 
-        val roomCode = rawCode.trim().uppercase().filter { it.isLetterOrDigit() }
-        if (roomCode.length !in 4..16) {
-            onResult(Result.failure(IllegalArgumentException("Código inválido.")))
+        val roomCode = normalizeRoomCode(rawCode)
+        if (!isValidRoomCode(roomCode)) {
+            onResult(Result.failure(IllegalArgumentException("Código inválido (use de 6 a 32 caracteres).")))
             return
         }
 
@@ -181,7 +247,7 @@ class RoomRepository {
                 val existingGuestUid = snap.getString("guestUid")?.trim().orEmpty()
 
                 val isOccupiedByOther = existingGuestUid.isNotEmpty() && existingGuestUid != user.uid
-                val isAlreadyPairedOther = status == STATUS_PAIRED && existingGuestUid != user.uid
+                val isAlreadyPairedOther = status == HeProtocol.STATUS_PAIRED && existingGuestUid != user.uid
                 val isUnavailableStatus = status in UNAVAILABLE_STATUSES
 
                 if (isOccupiedByOther || isAlreadyPairedOther || isUnavailableStatus) {
@@ -193,14 +259,13 @@ class RoomRepository {
                     return@addOnSuccessListener
                 }
 
-                val isAlreadyPairedToMe = existingGuestUid == user.uid && status == STATUS_PAIRED
+                val isAlreadyPairedToMe = existingGuestUid == user.uid && status == HeProtocol.STATUS_PAIRED
                 if (isAlreadyPairedToMe) {
-                    Log.i(TAG, "Reentry detected on rooms/$roomCode for same UID; skipping room update")
+                    Log.i(TAG, "Reentry detected on rooms/$roomCode for same UID; syncing user profile")
                     syncUserRoomId(user, roomCode, onResult)
                     return@addOnSuccessListener
                 }
 
-                // Garante perfil base antes de ocupar a sala, evitando falha tardia de criação de perfil
                 upsertUserProfile(
                     appAvailable = true,
                     user = user,
@@ -220,7 +285,7 @@ class RoomRepository {
                             val roomUpdates = hashMapOf<String, Any>(
                                 "guestUid" to user.uid,
                                 "guestName" to resolveDisplayName(user),
-                                "status" to STATUS_PAIRED,
+                                "status" to HeProtocol.STATUS_PAIRED,
                                 "updatedAt" to FieldValue.serverTimestamp()
                             )
 
@@ -278,6 +343,309 @@ class RoomRepository {
         }
     }
 
+    fun subscribeRoom(
+        roomCode: String,
+        onRoom: (RoomState?) -> Unit,
+        onError: ((Throwable) -> Unit)? = null
+    ): ListenerRegistration {
+        return firestore().collection("rooms").document(roomCode)
+            .addSnapshotListener { snap, error ->
+                if (error != null) {
+                    Log.w(TAG, "subscribeRoom($roomCode) error: ${describeFirestoreError(error)}")
+                    onError?.invoke(error)
+                    return@addSnapshotListener
+                }
+                if (snap == null || !snap.exists()) {
+                    onRoom(null)
+                    return@addSnapshotListener
+                }
+                val state = RoomState(
+                    roomCode = snap.getString("roomCode") ?: roomCode,
+                    hostUid = snap.getString("hostUid").orEmpty(),
+                    hostName = snap.getString("hostName")?.takeIf { it.isNotBlank() } ?: "H",
+                    guestUid = snap.getString("guestUid")?.takeIf { it.isNotBlank() },
+                    guestName = snap.getString("guestName")?.takeIf { it.isNotBlank() },
+                    status = snap.getString("status").orEmpty()
+                )
+                onRoom(state)
+            }
+    }
+
+    fun subscribeSignal(
+        roomCode: String,
+        channel: String,
+        onSignal: (SignalDoc?) -> Unit,
+        onError: ((Throwable) -> Unit)? = null
+    ): ListenerRegistration {
+        return firestore()
+            .collection("rooms").document(roomCode)
+            .collection("signals").document(channel)
+            .addSnapshotListener { snap, error ->
+                if (error != null) {
+                    Log.w(TAG, "subscribeSignal($channel) error: ${describeFirestoreError(error)}")
+                    onError?.invoke(error)
+                    return@addSnapshotListener
+                }
+                if (snap == null || !snap.exists()) {
+                    onSignal(null)
+                    return@addSnapshotListener
+                }
+                val type = snap.getString("type").orEmpty()
+                val status = snap.getString("status").orEmpty()
+                val fromUid = snap.getString("fromUid").orEmpty()
+                val toUid = snap.getString("toUid").orEmpty()
+                if (type.isBlank() || status.isBlank() || fromUid.isBlank() || toUid.isBlank()) {
+                    onSignal(null)
+                    return@addSnapshotListener
+                }
+                onSignal(
+                    SignalDoc(
+                        type = type,
+                        status = status,
+                        fromUid = fromUid,
+                        toUid = toUid,
+                        messageText = snap.getString("messageText"),
+                        offerSdp = snap.getString("offerSdp"),
+                        answerSdp = snap.getString("answerSdp")
+                    )
+                )
+            }
+    }
+
+    fun writeSignal(
+        roomCode: String,
+        channel: String,
+        signal: SignalDoc,
+        onComplete: ((Result<Unit>) -> Unit)? = null
+    ) {
+        val msg = signal.messageText?.trim()?.takeIf { it.isNotEmpty() }
+            ?.take(HeProtocol.MAX_MESSAGE_LENGTH)
+        val offer = signal.offerSdp
+        val answer = signal.answerSdp
+
+        if (offer != null && offer.length > HeProtocol.MAX_SDP_LENGTH) {
+            onComplete?.invoke(Result.failure(IllegalArgumentException("offerSdp excede 16 KB.")))
+            return
+        }
+        if (answer != null && answer.length > HeProtocol.MAX_SDP_LENGTH) {
+            onComplete?.invoke(Result.failure(IllegalArgumentException("answerSdp excede 16 KB.")))
+            return
+        }
+        if (signal.fromUid == signal.toUid || signal.fromUid.isBlank() || signal.toUid.isBlank()) {
+            onComplete?.invoke(Result.failure(IllegalArgumentException("Participantes de sinalização inválidos.")))
+            return
+        }
+
+        val payload = hashMapOf<String, Any?>(
+            "type" to signal.type,
+            "status" to signal.status,
+            "fromUid" to signal.fromUid,
+            "toUid" to signal.toUid,
+            "messageText" to msg,
+            "offerSdp" to offer,
+            "answerSdp" to answer,
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+
+        firestore()
+            .collection("rooms").document(roomCode)
+            .collection("signals").document(channel)
+            .set(payload)
+            .addOnSuccessListener {
+                onComplete?.invoke(Result.success(Unit))
+            }
+            .addOnFailureListener { e ->
+                Log.e(TAG, "writeSignal($channel) failed: ${describeFirestoreError(e)}", e)
+                onComplete?.invoke(Result.failure(e))
+            }
+    }
+
+    fun addIceCandidate(
+        roomCode: String,
+        channel: String,
+        fromUid: String,
+        candidate: String,
+        sdpMid: String?,
+        sdpMLineIndex: Int?
+    ) {
+        if (candidate.isBlank() || candidate.length > HeProtocol.MAX_CANDIDATE_LENGTH) return
+        val safeMid = sdpMid?.takeIf { it.isNotEmpty() && it.length <= HeProtocol.MAX_SDP_MID_LENGTH }
+        val safeIndex = sdpMLineIndex?.takeIf { it in 0..HeProtocol.MAX_SDP_MLINE_INDEX }
+
+        val payload = hashMapOf<String, Any?>(
+            "fromUid" to fromUid,
+            "candidate" to candidate,
+            "sdpMid" to safeMid,
+            "sdpMLineIndex" to safeIndex,
+            "createdAt" to FieldValue.serverTimestamp()
+        )
+
+        firestore()
+            .collection("rooms").document(roomCode)
+            .collection("signals").document(channel)
+            .collection("candidates")
+            .add(payload)
+            .addOnFailureListener { e ->
+                Log.w(TAG, "addIceCandidate($channel) failed: ${describeFirestoreError(e)}")
+            }
+    }
+
+    fun subscribeRemoteCandidates(
+        roomCode: String,
+        channel: String,
+        myUid: String,
+        onCandidate: (IceCandidatePayload) -> Unit,
+        onError: ((Throwable) -> Unit)? = null
+    ): ListenerRegistration {
+        return firestore()
+            .collection("rooms").document(roomCode)
+            .collection("signals").document(channel)
+            .collection("candidates")
+            .orderBy("createdAt", Query.Direction.ASCENDING)
+            .limit(100)
+            .addSnapshotListener { snap, error ->
+                if (error != null) {
+                    Log.w(TAG, "subscribeRemoteCandidates($channel) error: ${describeFirestoreError(error)}")
+                    onError?.invoke(error)
+                    return@addSnapshotListener
+                }
+                if (snap == null) return@addSnapshotListener
+                for (change in snap.documentChanges) {
+                    if (change.type != DocumentChange.Type.ADDED) continue
+                    val doc = change.document
+                    val fromUid = doc.getString("fromUid").orEmpty()
+                    val candidate = doc.getString("candidate").orEmpty()
+                    if (fromUid == myUid || candidate.isBlank()) continue
+                    val sdpMid = doc.getString("sdpMid")
+                    val indexNum = doc.getLong("sdpMLineIndex")?.toInt()
+                    onCandidate(
+                        IceCandidatePayload(
+                            fromUid = fromUid,
+                            candidate = candidate,
+                            sdpMid = sdpMid,
+                            sdpMLineIndex = indexNum
+                        )
+                    )
+                }
+            }
+    }
+
+    fun clearCandidates(
+        roomCode: String,
+        channel: String,
+        maxBatches: Int = 5,
+        onComplete: (() -> Unit)? = null
+    ) {
+        clearCandidatesBatch(roomCode, channel, maxBatches, onComplete)
+    }
+
+    private fun clearCandidatesBatch(
+        roomCode: String,
+        channel: String,
+        remainingBatches: Int,
+        onComplete: (() -> Unit)?
+    ) {
+        if (remainingBatches <= 0) {
+            onComplete?.invoke()
+            return
+        }
+        val db = firestore()
+        val ref = db.collection("rooms").document(roomCode)
+            .collection("signals").document(channel)
+            .collection("candidates")
+        ref.limit(100).get()
+            .addOnSuccessListener { snap ->
+                if (snap.isEmpty) {
+                    onComplete?.invoke()
+                    return@addOnSuccessListener
+                }
+                val batch: WriteBatch = db.batch()
+                snap.documents.forEach { batch.delete(it.reference) }
+                batch.commit()
+                    .addOnCompleteListener {
+                        if (snap.size() < 100) {
+                            onComplete?.invoke()
+                        } else {
+                            clearCandidatesBatch(roomCode, channel, remainingBatches - 1, onComplete)
+                        }
+                    }
+            }
+            .addOnFailureListener { e ->
+                Log.w(TAG, "clearCandidates($channel) failed: ${describeFirestoreError(e)}")
+                onComplete?.invoke()
+            }
+    }
+
+    fun writeTelemetry(
+        roomCode: String,
+        snapshot: TelemetrySnapshot,
+        onComplete: ((Result<Unit>) -> Unit)? = null
+    ) {
+        val safeBattery = snapshot.batteryPercent?.coerceIn(0, 100)
+        val safeWifi = snapshot.wifiName?.trim()?.takeIf { it.isNotEmpty() }
+            ?.take(HeProtocol.MAX_WIFI_NAME_LENGTH)
+        val safeLat = snapshot.lat?.takeIf { it in -90.0..90.0 }
+        val safeLng = snapshot.lng?.takeIf { it in -180.0..180.0 }
+        val safeAcc = snapshot.accuracyMeters?.takeIf { it in 0.0..50000.0 }
+
+        val payload = hashMapOf<String, Any?>(
+            "ownerUid" to snapshot.ownerUid,
+            "batteryPercent" to safeBattery,
+            "batteryCharging" to snapshot.batteryCharging,
+            "batteryUpdatedAt" to if (snapshot.hasBatteryUpdate) FieldValue.serverTimestamp() else null,
+            "wifiName" to safeWifi,
+            "lat" to safeLat,
+            "lng" to safeLng,
+            "accuracyMeters" to safeAcc,
+            "locationSharing" to snapshot.locationSharing,
+            "locationUpdatedAt" to if (snapshot.hasLocationUpdate) FieldValue.serverTimestamp() else null,
+            "cameraSharing" to snapshot.cameraSharing,
+            "micSharing" to snapshot.micSharing,
+            "screenSharing" to snapshot.screenSharing,
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+
+        firestore()
+            .collection("rooms").document(roomCode)
+            .collection("state").document("telemetry")
+            .set(payload)
+            .addOnSuccessListener {
+                onComplete?.invoke(Result.success(Unit))
+            }
+            .addOnFailureListener { e ->
+                Log.w(TAG, "writeTelemetry failed: ${describeFirestoreError(e)}")
+                onComplete?.invoke(Result.failure(e))
+            }
+    }
+
+    fun writeNotification(
+        roomCode: String,
+        ownerUid: String,
+        appName: String,
+        title: String,
+        body: String
+    ) {
+        val safeAppName = appName.trim().take(HeProtocol.MAX_APP_NAME_LENGTH).ifEmpty { "App" }
+        val safeTitle = title.trim().take(HeProtocol.MAX_NOTIFICATION_TITLE_LENGTH)
+        val safeBody = body.trim().take(HeProtocol.MAX_NOTIFICATION_BODY_LENGTH)
+
+        val payload = hashMapOf<String, Any>(
+            "ownerUid" to ownerUid,
+            "appName" to safeAppName,
+            "title" to safeTitle,
+            "body" to safeBody,
+            "receivedAt" to FieldValue.serverTimestamp()
+        )
+
+        firestore()
+            .collection("rooms").document(roomCode)
+            .collection("notifications")
+            .add(payload)
+            .addOnFailureListener { e ->
+                Log.w(TAG, "writeNotification failed: ${describeFirestoreError(e)}")
+            }
+    }
+
     private fun describeFirestoreError(error: Throwable): String {
         val code = (error as? FirebaseFirestoreException)?.code?.name ?: error.javaClass.simpleName
         return "$code: ${error.message.orEmpty()}"
@@ -295,9 +663,8 @@ class RoomRepository {
 
     companion object {
         private const val TAG = "HeRoomRepo"
-        const val H_FIRESTORE_DATABASE_ID = "ai-studio-hhe-2dc1da6b-5ef4-4862-aba7-8382c109d399"
-        private const val ROLE_E = "E"
-        private const val STATUS_PAIRED = "paired"
+        const val H_FIRESTORE_DATABASE_ID = HeProtocol.FIRESTORE_DATABASE_ID
+        private val ROOM_CODE_REGEX = Regex("^[A-Za-z0-9_\\-]+$")
         private val UNAVAILABLE_STATUSES = setOf("closed", "ended", "expired", "inactive", "archived")
     }
 }

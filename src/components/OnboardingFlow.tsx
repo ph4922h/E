@@ -26,9 +26,9 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
 
   const handleCodeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-    if (cleaned.length < 4 || cleaned.length > 16) {
-      setCodeError('Código inválido.');
+    const cleaned = code.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    if (cleaned.length < 6 || cleaned.length > 32) {
+      setCodeError('Código inválido (use de 6 a 32 caracteres).');
       return;
     }
     setCodeError(null);
@@ -85,12 +85,12 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                   aria-label="Código"
                   value={code}
                   onChange={(e) => {
-                    const next = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+                    const next = e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '');
                     setCode(next);
                     if (codeError) setCodeError(null);
                   }}
                   placeholder="Digite o código"
-                  maxLength={16}
+                  maxLength={32}
                   className="w-full min-h-[44px] bg-transparent text-center text-lg font-semibold tracking-widest font-mono-code text-[#E8EAED] placeholder:text-[#7A818E] placeholder:font-sans placeholder:tracking-normal placeholder:font-normal focus:outline-none"
                   autoFocus
                 />

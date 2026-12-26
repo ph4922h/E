@@ -43,10 +43,24 @@ class DeviceStateStore(context: Context) {
             .apply()
     }
 
+    fun getHostUid(): String = prefs.getString("host_uid", "") ?: ""
+
+    fun setHostUid(hostUid: String) {
+        prefs.edit().putString("host_uid", hostUid).apply()
+    }
+
+    fun getHostName(): String = prefs.getString("host_name", "H") ?: "H"
+
+    fun setHostName(hostName: String) {
+        prefs.edit().putString("host_name", hostName.ifBlank { "H" }).apply()
+    }
+
     fun clearPairing() {
         prefs.edit()
             .remove("room_id")
             .remove("pairing_code")
+            .remove("host_uid")
+            .remove("host_name")
             .putString("stage", AppStage.ONBOARDING.name)
             .apply()
     }
@@ -56,11 +70,20 @@ class DeviceStateStore(context: Context) {
         return saved.mapNotNull { id -> DevicePermission.entries.find { it.id == id } }.toSet()
     }
 
+    fun setGrantedPermissions(permissions: Set<DevicePermission>): Set<DevicePermission> {
+        prefs.edit()
+            .putStringSet("granted_permissions", permissions.map { it.id }.toSet())
+            .apply()
+        return permissions
+    }
+
     fun markPermissionGranted(permission: DevicePermission): Set<DevicePermission> {
         val updated = getGrantedPermissions() + permission
-        prefs.edit()
-            .putStringSet("granted_permissions", updated.map { it.id }.toSet())
-            .apply()
-        return updated
+        return setGrantedPermissions(updated)
+    }
+
+    fun removePermission(permission: DevicePermission): Set<DevicePermission> {
+        val updated = getGrantedPermissions() - permission
+        return setGrantedPermissions(updated)
     }
 }

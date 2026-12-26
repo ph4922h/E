@@ -18,15 +18,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,23 +31,33 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
-import br.familia.e.ui.HeColors
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import br.familia.e.data.AppStage
 import br.familia.e.data.DevicePermission
 import br.familia.e.data.DeviceStateStore
+import br.familia.e.data.HeProtocol
 import br.familia.e.data.RoomRepository
+import br.familia.e.ui.HeColors
 import br.familia.e.ui.LockedScreen
+import br.familia.e.ui.ManageConnectionDialog
 import br.familia.e.ui.OnboardingScreen
 import br.familia.e.ui.PermissionsScreen
+import br.familia.e.ui.SessionOverlays
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
 import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes
@@ -75,6 +82,9 @@ class MainActivity : ComponentActivity() {
     private var pendingRuntimePermission: DevicePermission? = null
     private var showLocationRationaleDialog by mutableStateOf(false)
     private var showScreenCaptureRationaleDialog by mutableStateOf(false)
+    private var showManageDialog by mutableStateOf(false)
+    private var notificationAccessEnabled by mutableStateOf(false)
+    private var lastHandledUnpairSeq = 0L
 
     private val googleSignInLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -113,23 +123,27 @@ class MainActivity : ComponentActivity() {
                         authError = null
                         val currentUser = FirebaseAuth.getInstance().currentUser
                         if (currentUser != null) {
+                            val existingRoom = store.getRoomId().takeIf { it.isNotBlank() }
                             roomRepository.upsertUserProfile(
                                 appAvailable = isFirebaseReady(),
                                 user = currentUser,
-                                roomId = store.getRoomId().takeIf { it.isNotBlank() }
+                                roomId = existingRoom
                             )
+                            if (existingRoom != null) {
+                                HeSessionCoordinator.startSession(applicationContext, existingRoom, currentUser)
+                            }
                         }
                     } else {
                         val ex = authTask.exception
                         val firebaseCode = (ex as? FirebaseAuthException)?.errorCode ?: "UNKNOWN"
-                        Log.e(TAG, "FirebaseAuth signInWithCredential failed: code=$firebaseCode type=${ex?.javaClass?.simpleName}", ex)
+                        Log.e(TAG, "FirebaseAuth signInWithCredential failed: code=$firebaseCode", ex)
                         authError = "Falha no Firebase Auth ($firebaseCode)."
                     }
                 }
         } catch (e: ApiException) {
             isBusy = false
             val code = e.statusCode
-            Log.e(TAG, "Google Sign-In ApiException: statusCode=$code resultCode=${result.resultCode}", e)
+            Log.e(TAG, "Google Sign-In ApiException: statusCode=$code", e)
             authError = when (code) {
                 GoogleSignInStatusCodes.SIGN_IN_CANCELLED,
                 CommonStatusCodes.CANCELED -> "Login cancelado pelo usuário."
@@ -146,11 +160,41 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val screenCaptureLauncher = registerForActivityResult(
+    // Launcher exclusivo para o checklist inicial de permissões (não armazena token de captura)
+    private val onboardingScreenCaptureLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             grantedPermissions = store.markPermissionGranted(DevicePermission.SCREEN)
+        }
+    }
+
+    // Launcher exclusivo para cada NOVA sessão de transmissão de tela solicitada por H
+    private val activeScreenProjectionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            HeSessionCoordinator.startScreenShareWithProjection(applicationContext, data)
+        } else {
+            HeSessionCoordinator.rejectIncomingScreen(applicationContext)
+        }
+    }
+
+    // Launcher de permissões runtime solicitadas no momento de aceitar chamada (signals/call)
+    private val callPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        val pendingReq = HeSessionCoordinator.uiState.value.incomingCallRequest
+        if (pendingReq == null) return@registerForActivityResult
+        val needsCamera = pendingReq.type == HeProtocol.TYPE_VIDEO_CALL
+        val micGranted = hasPermission(Manifest.permission.RECORD_AUDIO)
+        val camGranted = !needsCamera || hasPermission(Manifest.permission.CAMERA)
+        syncSystemPermissionsOnResume()
+        if (micGranted && camGranted) {
+            HeSessionCoordinator.acceptIncomingCallWithPermissions(applicationContext)
+        } else {
+            HeSessionCoordinator.rejectIncomingCall(applicationContext)
         }
     }
 
@@ -166,6 +210,7 @@ class MainActivity : ComponentActivity() {
                 if (hasPermission(Manifest.permission.CAMERA)) {
                     grantedPermissions = store.markPermissionGranted(DevicePermission.CAMERA)
                 } else if (!anyGranted) {
+                    grantedPermissions = store.removePermission(DevicePermission.CAMERA)
                     openAppDetailsSettings()
                 }
             }
@@ -173,6 +218,7 @@ class MainActivity : ComponentActivity() {
                 if (hasPermission(Manifest.permission.RECORD_AUDIO)) {
                     grantedPermissions = store.markPermissionGranted(DevicePermission.MICROPHONE)
                 } else if (!anyGranted) {
+                    grantedPermissions = store.removePermission(DevicePermission.MICROPHONE)
                     openAppDetailsSettings()
                 }
             }
@@ -193,6 +239,7 @@ class MainActivity : ComponentActivity() {
                         grantedPermissions = store.markPermissionGranted(DevicePermission.LOCATION)
                     }
                 } else {
+                    grantedPermissions = store.removePermission(DevicePermission.LOCATION)
                     openAppDetailsSettings()
                 }
             }
@@ -200,11 +247,13 @@ class MainActivity : ComponentActivity() {
                 if (hasNotificationPermission()) {
                     grantedPermissions = store.markPermissionGranted(DevicePermission.NOTIFICATIONS)
                 } else {
+                    grantedPermissions = store.removePermission(DevicePermission.NOTIFICATIONS)
                     openNotificationSettings()
                 }
             }
             else -> Unit
         }
+        HeSessionCoordinator.onPermissionsChanged()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -213,8 +262,11 @@ class MainActivity : ComponentActivity() {
 
         store = DeviceStateStore(this)
         roomRepository = RoomRepository()
+        HeSessionCoordinator.ensureInitialized(applicationContext)
+
         stage = store.getStage()
         grantedPermissions = store.getGrantedPermissions()
+        notificationAccessEnabled = isNotificationListenerEnabled()
 
         if (FirebaseApp.getApps(this).isEmpty()) {
             FirebaseApp.initializeApp(this)
@@ -223,24 +275,45 @@ class MainActivity : ComponentActivity() {
             val currentUser = FirebaseAuth.getInstance().currentUser
             isSignedIn = currentUser != null
             if (currentUser != null) {
+                val roomId = store.getRoomId().takeIf { it.isNotBlank() }
                 roomRepository.upsertUserProfile(
                     appAvailable = true,
                     user = currentUser,
-                    roomId = store.getRoomId().takeIf { it.isNotBlank() }
+                    roomId = roomId
                 )
+                if (roomId != null) {
+                    HeSessionCoordinator.startSession(applicationContext, roomId, currentUser)
+                } else if (stage != AppStage.ONBOARDING) {
+                    store.setStage(AppStage.ONBOARDING)
+                    stage = AppStage.ONBOARDING
+                }
             } else {
                 clearCachedGoogleSignIn()
+                if (stage != AppStage.ONBOARDING) {
+                    store.setStage(AppStage.ONBOARDING)
+                    stage = AppStage.ONBOARDING
+                }
             }
         } else {
             Log.e(TAG, "FirebaseApp is not initialized in onCreate")
         }
 
         setContent {
+            val sessionState by HeSessionCoordinator.uiState.collectAsState()
             val lifecycleOwner = LocalLifecycleOwner.current
+
             DisposableEffect(lifecycleOwner) {
                 val observer = LifecycleEventObserver { _, event ->
-                    if (event == Lifecycle.Event.ON_RESUME && stage == AppStage.PERMISSIONS) {
-                        syncSystemPermissionsOnResume()
+                    when (event) {
+                        Lifecycle.Event.ON_RESUME -> {
+                            HeSessionCoordinator.setAppForeground(true)
+                            notificationAccessEnabled = isNotificationListenerEnabled()
+                            syncSystemPermissionsOnResume()
+                        }
+                        Lifecycle.Event.ON_PAUSE -> {
+                            HeSessionCoordinator.setAppForeground(false)
+                        }
+                        else -> Unit
                     }
                 }
                 lifecycleOwner.lifecycle.addObserver(observer)
@@ -249,177 +322,258 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            when (stage) {
-                AppStage.LOCKED -> LockedScreen()
-                AppStage.PERMISSIONS -> {
-                    PermissionsScreen(
-                        grantedPermissions = grantedPermissions,
-                        onRequestPermission = { permission -> requestOrRedirectPermission(permission) },
-                        onContinueClick = {
-                            if (grantedPermissions.size == DevicePermission.entries.size) {
-                                store.setStage(AppStage.LOCKED)
-                                stage = AppStage.LOCKED
+            // Reage automaticamente quando H desvincula ou exclui a sala
+            LaunchedEffect(sessionState.unpairEventSeq) {
+                if (sessionState.unpairEventSeq > lastHandledUnpairSeq) {
+                    lastHandledUnpairSeq = sessionState.unpairEventSeq
+                    showManageDialog = false
+                    stage = AppStage.ONBOARDING
+                    authError = null
+                }
+            }
+
+            Box(modifier = Modifier.fillMaxSize()) {
+                when (stage) {
+                    AppStage.LOCKED -> LockedScreen(
+                        onManageClick = {
+                            notificationAccessEnabled = isNotificationListenerEnabled()
+                            showManageDialog = true
+                        }
+                    )
+                    AppStage.PERMISSIONS -> {
+                        PermissionsScreen(
+                            grantedPermissions = grantedPermissions,
+                            onRequestPermission = { permission -> requestOrRedirectPermission(permission) },
+                            onContinueClick = {
+                                if (grantedPermissions.size == DevicePermission.entries.size) {
+                                    store.setStage(AppStage.LOCKED)
+                                    stage = AppStage.LOCKED
+                                }
+                            }
+                        )
+
+                        if (showLocationRationaleDialog) {
+                            AlertDialog(
+                                onDismissRequest = { showLocationRationaleDialog = false },
+                                containerColor = HeColors.Card,
+                                titleContentColor = HeColors.TextPrimary,
+                                textContentColor = HeColors.TextMuted,
+                                shape = RoundedCornerShape(20.dp),
+                                title = {
+                                    Text(
+                                        text = "Permitir o tempo todo",
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = HeColors.TextPrimary
+                                    )
+                                },
+                                text = {
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Text(
+                                            text = "Para que a localização funcione em segundo plano com o aplicativo fechado, o Android exige que você selecione a opção de permissão contínua.",
+                                            fontSize = 14.sp,
+                                            color = HeColors.TextPrimary,
+                                            lineHeight = 20.sp
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(HeColors.ControlBg)
+                                                .border(1.dp, HeColors.ControlBorder, RoundedCornerShape(12.dp))
+                                                .padding(12.dp)
+                                        ) {
+                                            Text(
+                                                text = "1. Toque em 'Continuar' abaixo.\n2. Na tela do sistema, selecione:\n   👉 'Permitir o tempo todo'",
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = HeColors.AccentBlue,
+                                                lineHeight = 18.sp
+                                            )
+                                        }
+                                    }
+                                },
+                                confirmButton = {
+                                    Button(
+                                        onClick = {
+                                            showLocationRationaleDialog = false
+                                            requestBackgroundLocationOrSettings()
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = HeColors.AccentBlue,
+                                            contentColor = HeColors.AccentBlueText
+                                        ),
+                                        shape = RoundedCornerShape(12.dp)
+                                    ) {
+                                        Text("Continuar", fontWeight = FontWeight.SemiBold)
+                                    }
+                                },
+                                dismissButton = {
+                                    Button(
+                                        onClick = { showLocationRationaleDialog = false },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = HeColors.ControlBg,
+                                            contentColor = HeColors.TextPrimary
+                                        ),
+                                        shape = RoundedCornerShape(12.dp)
+                                    ) {
+                                        Text("Agora não")
+                                    }
+                                }
+                            )
+                        }
+
+                        if (showScreenCaptureRationaleDialog) {
+                            AlertDialog(
+                                onDismissRequest = { showScreenCaptureRationaleDialog = false },
+                                containerColor = HeColors.Card,
+                                titleContentColor = HeColors.TextPrimary,
+                                textContentColor = HeColors.TextMuted,
+                                shape = RoundedCornerShape(20.dp),
+                                title = {
+                                    Text(
+                                        text = "Transmissão da tela inteira",
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = HeColors.TextPrimary
+                                    )
+                                },
+                                text = {
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Text(
+                                            text = "Para que a transmissão funcione perfeitamente, o aplicativo precisa capturar o dispositivo por completo.",
+                                            fontSize = 14.sp,
+                                            color = HeColors.TextPrimary,
+                                            lineHeight = 20.sp
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(HeColors.ControlBg)
+                                                .border(1.dp, HeColors.ControlBorder, RoundedCornerShape(12.dp))
+                                                .padding(12.dp)
+                                        ) {
+                                            Text(
+                                                text = "Atenção na próxima tela do Android:\nNo campo 'Escopo', certifique-se de escolher:\n👉 'Compartilhar a tela inteira'\n(Não selecione 'um único app')",
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = HeColors.AccentBlue,
+                                                lineHeight = 18.sp
+                                            )
+                                        }
+                                    }
+                                },
+                                confirmButton = {
+                                    Button(
+                                        onClick = {
+                                            showScreenCaptureRationaleDialog = false
+                                            launchOnboardingScreenCaptureIntent()
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = HeColors.AccentBlue,
+                                            contentColor = HeColors.AccentBlueText
+                                        ),
+                                        shape = RoundedCornerShape(12.dp)
+                                    ) {
+                                        Text("Entendi, continuar", fontWeight = FontWeight.SemiBold)
+                                    }
+                                },
+                                dismissButton = {
+                                    Button(
+                                        onClick = { showScreenCaptureRationaleDialog = false },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = HeColors.ControlBg,
+                                            contentColor = HeColors.TextPrimary
+                                        ),
+                                        shape = RoundedCornerShape(12.dp)
+                                    ) {
+                                        Text("Agora não")
+                                    }
+                                }
+                            )
+                        }
+                    }
+                    AppStage.ONBOARDING -> OnboardingScreen(
+                        isSignedIn = isSignedIn,
+                        isBusy = isBusy,
+                        errorMessage = authError,
+                        onGoogleSignInClick = { startGoogleSignIn() },
+                        onCodeSubmit = { code -> pairWithRoom(code) },
+                        onSwitchAccountClick = { handleSwitchAccount() },
+                        onCodeChanged = {
+                            if (authError != null) {
+                                authError = null
                             }
                         }
                     )
-
-                    if (showLocationRationaleDialog) {
-                        AlertDialog(
-                            onDismissRequest = { showLocationRationaleDialog = false },
-                            containerColor = HeColors.Card,
-                            titleContentColor = HeColors.TextPrimary,
-                            textContentColor = HeColors.TextMuted,
-                            shape = RoundedCornerShape(20.dp),
-                            title = {
-                                Text(
-                                    text = "Permitir o tempo todo",
-                                    fontSize = 18.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = HeColors.TextPrimary
-                                )
-                            },
-                            text = {
-                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Text(
-                                        text = "Para que a localização funcione em segundo plano com o aplicativo fechado, o Android exige que você selecione a opção de permissão contínua.",
-                                        fontSize = 14.sp,
-                                        color = HeColors.TextPrimary,
-                                        lineHeight = 20.sp
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(HeColors.ControlBg)
-                                            .border(1.dp, HeColors.ControlBorder, RoundedCornerShape(12.dp))
-                                            .padding(12.dp)
-                                    ) {
-                                        Text(
-                                            text = "1. Toque em 'Continuar' abaixo.\n2. Na tela do sistema, selecione:\n   👉 'Permitir o tempo todo'",
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            color = HeColors.AccentBlue,
-                                            lineHeight = 18.sp
-                                        )
-                                    }
-                                }
-                            },
-                            confirmButton = {
-                                Button(
-                                    onClick = {
-                                        showLocationRationaleDialog = false
-                                        requestBackgroundLocationOrSettings()
-                                    },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = HeColors.AccentBlue,
-                                        contentColor = HeColors.AccentBlueText
-                                    ),
-                                    shape = RoundedCornerShape(12.dp)
-                                ) {
-                                    Text("Continuar", fontWeight = FontWeight.SemiBold)
-                                }
-                            },
-                            dismissButton = {
-                                Button(
-                                    onClick = { showLocationRationaleDialog = false },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = HeColors.ControlBg,
-                                        contentColor = HeColors.TextPrimary
-                                    ),
-                                    shape = RoundedCornerShape(12.dp)
-                                ) {
-                                    Text("Agora não")
-                                }
-                            }
-                        )
-                    }
-
-                    if (showScreenCaptureRationaleDialog) {
-                        AlertDialog(
-                            onDismissRequest = { showScreenCaptureRationaleDialog = false },
-                            containerColor = HeColors.Card,
-                            titleContentColor = HeColors.TextPrimary,
-                            textContentColor = HeColors.TextMuted,
-                            shape = RoundedCornerShape(20.dp),
-                            title = {
-                                Text(
-                                    text = "Transmissão da tela inteira",
-                                    fontSize = 18.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = HeColors.TextPrimary
-                                )
-                            },
-                            text = {
-                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Text(
-                                        text = "Para que a transmissão funcione perfeitamente, o aplicativo precisa capturar o dispositivo por completo.",
-                                        fontSize = 14.sp,
-                                        color = HeColors.TextPrimary,
-                                        lineHeight = 20.sp
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(HeColors.ControlBg)
-                                            .border(1.dp, HeColors.ControlBorder, RoundedCornerShape(12.dp))
-                                            .padding(12.dp)
-                                    ) {
-                                        Text(
-                                            text = "Atenção na próxima tela do Android:\nNo campo 'Escopo', certifique-se de escolher:\n👉 'Compartilhar a tela inteira'\n(Não selecione 'um único app')",
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            color = HeColors.AccentBlue,
-                                            lineHeight = 18.sp
-                                        )
-                                    }
-                                }
-                            },
-                            confirmButton = {
-                                Button(
-                                    onClick = {
-                                        showScreenCaptureRationaleDialog = false
-                                        launchScreenCaptureIntent()
-                                    },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = HeColors.AccentBlue,
-                                        contentColor = HeColors.AccentBlueText
-                                    ),
-                                    shape = RoundedCornerShape(12.dp)
-                                ) {
-                                    Text("Entendi, continuar", fontWeight = FontWeight.SemiBold)
-                                }
-                            },
-                            dismissButton = {
-                                Button(
-                                    onClick = { showScreenCaptureRationaleDialog = false },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = HeColors.ControlBg,
-                                        contentColor = HeColors.TextPrimary
-                                    ),
-                                    shape = RoundedCornerShape(12.dp)
-                                ) {
-                                    Text("Agora não")
-                                }
-                            }
-                        )
-                    }
                 }
-                AppStage.ONBOARDING -> OnboardingScreen(
-                    isSignedIn = isSignedIn,
-                    isBusy = isBusy,
-                    errorMessage = authError,
-                    onGoogleSignInClick = { startGoogleSignIn() },
-                    onCodeSubmit = { code -> pairWithRoom(code) },
-                    onSwitchAccountClick = { handleSwitchAccount() },
-                    onCodeChanged = {
-                        if (authError != null) {
-                            authError = null
-                        }
-                    }
+
+                // Diálogo discreto de gerenciamento do vínculo (acessível na LockedScreen)
+                if (showManageDialog) {
+                    ManageConnectionDialog(
+                        roomCode = sessionState.roomCode.ifBlank { store.getRoomId() },
+                        hostName = sessionState.hostName,
+                        notificationAccessEnabled = notificationAccessEnabled,
+                        onOpenNotificationAccess = { openNotificationListenerSettings() },
+                        onOpenPermissions = {
+                            showManageDialog = false
+                            store.setStage(AppStage.PERMISSIONS)
+                            stage = AppStage.PERMISSIONS
+                            syncSystemPermissionsOnResume()
+                        },
+                        onUnpairConfirm = {
+                            showManageDialog = false
+                            handleUnpairFromE()
+                        },
+                        onDismiss = { showManageDialog = false }
+                    )
+                }
+
+                // Overlays globais (sobrepõem qualquer tela, inclusive LockedScreen)
+                SessionOverlays(
+                    state = sessionState,
+                    eglBaseContext = { HeSessionCoordinator.getEglBaseContext(applicationContext) },
+                    onAcknowledgeMessage = { HeSessionCoordinator.acknowledgeMessage(applicationContext) },
+                    onAcceptCall = { handleAcceptIncomingCall() },
+                    onRejectCall = { HeSessionCoordinator.rejectIncomingCall(applicationContext) },
+                    onStopCall = { HeSessionCoordinator.stopCallFromUser(applicationContext) },
+                    onAcceptScreen = { handleAcceptIncomingScreen() },
+                    onRejectScreen = { HeSessionCoordinator.rejectIncomingScreen(applicationContext) },
+                    onStopScreen = { HeSessionCoordinator.stopScreenFromUser(applicationContext) },
+                    onDismissNotice = { HeSessionCoordinator.clearStatusNotice() }
                 )
             }
         }
+    }
+
+    private fun handleAcceptIncomingCall() {
+        val req = HeSessionCoordinator.uiState.value.incomingCallRequest ?: return
+        val needsCamera = req.type == HeProtocol.TYPE_VIDEO_CALL
+        val missing = buildList {
+            if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
+                add(Manifest.permission.RECORD_AUDIO)
+            }
+            if (needsCamera && !hasPermission(Manifest.permission.CAMERA)) {
+                add(Manifest.permission.CAMERA)
+            }
+        }
+        if (missing.isNotEmpty()) {
+            callPermissionLauncher.launch(missing.toTypedArray())
+        } else {
+            HeSessionCoordinator.acceptIncomingCallWithPermissions(applicationContext)
+        }
+    }
+
+    private fun handleAcceptIncomingScreen() {
+        // Contrato: SEMPRE solicitar novo diálogo oficial do Android a cada sessão de MediaProjection
+        val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+        } else {
+            manager.createScreenCaptureIntent()
+        }
+        activeScreenProjectionLauncher.launch(intent)
     }
 
     private fun isFirebaseReady(): Boolean {
@@ -461,6 +615,7 @@ class MainActivity : ComponentActivity() {
                         store.setStage(AppStage.PERMISSIONS)
                         stage = AppStage.PERMISSIONS
                         syncSystemPermissionsOnResume()
+                        HeSessionCoordinator.startSession(applicationContext, pairedRoomCode, currentUser)
                     }
                     .onFailure { error ->
                         authError = error.message ?: "Não foi possível parear com a sala."
@@ -469,25 +624,46 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun handleUnpairFromE() {
+        val currentUser = if (isFirebaseReady()) FirebaseAuth.getInstance().currentUser else null
+        if (currentUser == null) {
+            HeSessionCoordinator.stopAllAndDetach(applicationContext)
+            store.clearPairing()
+            stage = AppStage.ONBOARDING
+            return
+        }
+        isBusy = true
+        HeSessionCoordinator.unpairFromE(applicationContext, currentUser) {
+            runOnUiThread {
+                isBusy = false
+                stage = AppStage.ONBOARDING
+                authError = null
+            }
+        }
+    }
+
     private fun handleSwitchAccount() {
         val firebaseReady = isFirebaseReady()
         val currentUser = if (firebaseReady) FirebaseAuth.getInstance().currentUser else null
 
-        store.clearPairing()
         if (firebaseReady && currentUser != null) {
-            roomRepository.unpairProfile(appAvailable = true, user = currentUser) {
+            HeSessionCoordinator.unpairFromE(applicationContext, currentUser) {
                 runOnUiThread {
                     FirebaseAuth.getInstance().signOut()
                     clearCachedGoogleSignIn()
                     isSignedIn = false
                     authError = null
+                    stage = AppStage.ONBOARDING
                 }
             }
             return
         }
+        HeSessionCoordinator.stopAllAndDetach(applicationContext)
+        store.clearPairing()
         clearCachedGoogleSignIn()
         isSignedIn = false
         authError = null
+        stage = AppStage.ONBOARDING
     }
 
     private fun buildGoogleSignInOptions(webClientId: String): GoogleSignInOptions {
@@ -514,7 +690,6 @@ class MainActivity : ComponentActivity() {
         }
         if (FirebaseApp.getApps(this).isEmpty()) {
             isBusy = false
-            Log.e(TAG, "startGoogleSignIn aborted: FirebaseApp not initialized (missing google-services.json)")
             authError = "Firebase não configurado no aplicativo."
             return
         }
@@ -522,7 +697,6 @@ class MainActivity : ComponentActivity() {
         val webClientIdRes = resources.getIdentifier("default_web_client_id", "string", packageName)
         if (webClientIdRes == 0) {
             isBusy = false
-            Log.e(TAG, "startGoogleSignIn aborted: default_web_client_id string resource not found")
             authError = "Configuração OAuth ausente (default_web_client_id)."
             return
         }
@@ -530,7 +704,6 @@ class MainActivity : ComponentActivity() {
         val playAvailability = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(this)
         if (playAvailability != ConnectionResult.SUCCESS) {
             isBusy = false
-            Log.e(TAG, "startGoogleSignIn aborted: Google Play Services unavailable (code=$playAvailability)")
             authError = "Google Play Services indisponível (código $playAvailability)."
             return
         }
@@ -538,7 +711,6 @@ class MainActivity : ComponentActivity() {
         val webClientId = getString(webClientIdRes)
         if (webClientId.isBlank()) {
             isBusy = false
-            Log.e(TAG, "startGoogleSignIn aborted: default_web_client_id is blank")
             authError = "Configuração OAuth inválida."
             return
         }
@@ -548,7 +720,6 @@ class MainActivity : ComponentActivity() {
 
         try {
             val client = GoogleSignIn.getClient(this, buildGoogleSignInOptions(webClientId))
-            Log.i(TAG, "Launching Google Sign-In account selector intent")
             googleSignInLauncher.launch(client.signInIntent)
         } catch (e: Exception) {
             isBusy = false
@@ -615,24 +786,45 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * Sincroniza o estado real das permissões no Android, REMOVENDO do armazenamento local
+     * qualquer permissão que o usuário tenha revogado nas configurações do sistema.
+     */
     private fun syncSystemPermissionsOnResume() {
-        var updated = store.getGrantedPermissions()
+        val current = store.getGrantedPermissions().toMutableSet()
+
         if (hasPermission(Manifest.permission.CAMERA)) {
-            updated = store.markPermissionGranted(DevicePermission.CAMERA)
+            current.add(DevicePermission.CAMERA)
+        } else {
+            current.remove(DevicePermission.CAMERA)
         }
+
         if (hasPermission(Manifest.permission.RECORD_AUDIO)) {
-            updated = store.markPermissionGranted(DevicePermission.MICROPHONE)
+            current.add(DevicePermission.MICROPHONE)
+        } else {
+            current.remove(DevicePermission.MICROPHONE)
         }
+
         if (hasLocationPermission()) {
-            updated = store.markPermissionGranted(DevicePermission.LOCATION)
+            current.add(DevicePermission.LOCATION)
+        } else {
+            current.remove(DevicePermission.LOCATION)
         }
+
         if (hasNotificationPermission()) {
-            updated = store.markPermissionGranted(DevicePermission.NOTIFICATIONS)
+            current.add(DevicePermission.NOTIFICATIONS)
+        } else {
+            current.remove(DevicePermission.NOTIFICATIONS)
         }
+
         if (isIgnoringBatteryOptimizations()) {
-            updated = store.markPermissionGranted(DevicePermission.BACKGROUND)
+            current.add(DevicePermission.BACKGROUND)
+        } else {
+            current.remove(DevicePermission.BACKGROUND)
         }
-        grantedPermissions = updated
+
+        grantedPermissions = store.setGrantedPermissions(current)
+        HeSessionCoordinator.onPermissionsChanged()
     }
 
     private fun hasPermission(permission: String): Boolean {
@@ -661,13 +853,17 @@ class MainActivity : ComponentActivity() {
         return pm.isIgnoringBatteryOptimizations(packageName)
     }
 
-    private fun launchScreenCaptureIntent() {
+    private fun isNotificationListenerEnabled(): Boolean {
+        return NotificationManagerCompat.getEnabledListenerPackages(this).contains(packageName)
+    }
+
+    private fun launchOnboardingScreenCaptureIntent() {
         val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val config = MediaProjectionConfig.createConfigForDefaultDisplay()
-            screenCaptureLauncher.launch(manager.createScreenCaptureIntent(config))
+            onboardingScreenCaptureLauncher.launch(manager.createScreenCaptureIntent(config))
         } else {
-            screenCaptureLauncher.launch(manager.createScreenCaptureIntent())
+            onboardingScreenCaptureLauncher.launch(manager.createScreenCaptureIntent())
         }
     }
 
@@ -703,6 +899,14 @@ class MainActivity : ComponentActivity() {
             putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
         }
         startActivity(intent)
+    }
+
+    private fun openNotificationListenerSettings() {
+        runCatching {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        }.onFailure {
+            openAppDetailsSettings()
+        }
     }
 
     private fun openBatteryOptimizationSettings() {
