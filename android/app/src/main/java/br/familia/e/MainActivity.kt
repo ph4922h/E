@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -32,9 +33,14 @@ import br.familia.e.ui.OnboardingScreen
 import br.familia.e.ui.PermissionsScreen
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
 import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.GoogleAuthProvider
 
 class MainActivity : ComponentActivity() {
@@ -50,35 +56,62 @@ class MainActivity : ComponentActivity() {
     private val googleSignInLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode != Activity.RESULT_OK) {
+        val intentData = result.data
+        if (intentData == null) {
             isBusy = false
-            authError = "Não foi possível entrar com a conta Google."
+            if (result.resultCode == Activity.RESULT_CANCELED) {
+                Log.i(TAG, "Google Sign-In canceled by user (resultCode=RESULT_CANCELED, no intent data)")
+                authError = "Login cancelado."
+            } else {
+                Log.e(TAG, "Google Sign-In returned null data (resultCode=${result.resultCode})")
+                authError = "Falha no retorno do Google Sign-In (código ${result.resultCode})."
+            }
             return@registerForActivityResult
         }
 
-        val task = GoogleSignIn.getSignedInAccountFromIntent(result.data)
+        val task = GoogleSignIn.getSignedInAccountFromIntent(intentData)
         try {
             val account = task.getResult(ApiException::class.java)
             val idToken = account.idToken
             if (idToken.isNullOrBlank()) {
                 isBusy = false
-                authError = "Não foi possível entrar com a conta Google."
+                Log.e(TAG, "Google Sign-In succeeded without ID token (check default_web_client_id / OAuth config)")
+                authError = "Configuração OAuth incompleta: token ausente."
                 return@registerForActivityResult
             }
+
             val credential = GoogleAuthProvider.getCredential(idToken, null)
             FirebaseAuth.getInstance().signInWithCredential(credential)
                 .addOnCompleteListener { authTask ->
                     isBusy = false
                     if (authTask.isSuccessful) {
+                        Log.i(TAG, "FirebaseAuth signInWithCredential succeeded")
                         isSignedIn = true
                         authError = null
                     } else {
-                        authError = "Não foi possível entrar com a conta Google."
+                        val ex = authTask.exception
+                        val firebaseCode = (ex as? FirebaseAuthException)?.errorCode ?: "UNKNOWN"
+                        Log.e(TAG, "FirebaseAuth signInWithCredential failed: code=$firebaseCode type=${ex?.javaClass?.simpleName}", ex)
+                        authError = "Falha no Firebase Auth ($firebaseCode)."
                     }
                 }
-        } catch (_: Exception) {
+        } catch (e: ApiException) {
             isBusy = false
-            authError = "Não foi possível entrar com a conta Google."
+            val code = e.statusCode
+            Log.e(TAG, "Google Sign-In ApiException: statusCode=$code resultCode=${result.resultCode}", e)
+            authError = when (code) {
+                GoogleSignInStatusCodes.SIGN_IN_CANCELLED,
+                CommonStatusCodes.CANCELED -> "Login cancelado pelo usuário."
+                CommonStatusCodes.DEVELOPER_ERROR -> "Erro 10 (DEVELOPER_ERROR): verifique SHA-1, pacote e OAuth."
+                GoogleSignInStatusCodes.SIGN_IN_FAILED -> "Erro 12500 (SIGN_IN_FAILED): verifique configuração OAuth no Firebase."
+                GoogleSignInStatusCodes.SIGN_IN_CURRENTLY_IN_PROGRESS -> "Login já está em andamento (12502)."
+                CommonStatusCodes.NETWORK_ERROR -> "Sem conexão para entrar com o Google (erro 7)."
+                else -> "Erro Google Sign-In (código $code)."
+            }
+        } catch (e: Exception) {
+            isBusy = false
+            Log.e(TAG, "Unexpected error processing Google Sign-In result: ${e.javaClass.simpleName}", e)
+            authError = "Erro inesperado no login Google."
         }
     }
 
@@ -143,8 +176,16 @@ class MainActivity : ComponentActivity() {
         stage = store.getStage()
         grantedPermissions = store.getGrantedPermissions()
 
+        if (FirebaseApp.getApps(this).isEmpty()) {
+            FirebaseApp.initializeApp(this)
+        }
         if (FirebaseApp.getApps(this).isNotEmpty()) {
             isSignedIn = FirebaseAuth.getInstance().currentUser != null
+            if (!isSignedIn) {
+                clearCachedGoogleSignIn()
+            }
+        } else {
+            Log.e(TAG, "FirebaseApp is not initialized in onCreate")
         }
 
         setContent {
@@ -190,6 +231,7 @@ class MainActivity : ComponentActivity() {
                         if (FirebaseApp.getApps(this).isNotEmpty()) {
                             FirebaseAuth.getInstance().signOut()
                         }
+                        clearCachedGoogleSignIn()
                         isSignedIn = false
                         authError = null
                     }
@@ -198,29 +240,70 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun buildGoogleSignInOptions(webClientId: String): GoogleSignInOptions {
+        return GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+            .requestIdToken(webClientId)
+            .requestEmail()
+            .build()
+    }
+
+    private fun clearCachedGoogleSignIn() {
+        val webClientIdRes = resources.getIdentifier("default_web_client_id", "string", packageName)
+        if (webClientIdRes == 0) return
+        runCatching {
+            val client = GoogleSignIn.getClient(this, buildGoogleSignInOptions(getString(webClientIdRes)))
+            client.signOut()
+        }.onFailure { e ->
+            Log.w(TAG, "Failed to clear cached GoogleSignIn session", e)
+        }
+    }
+
     private fun startGoogleSignIn() {
         if (FirebaseApp.getApps(this).isEmpty()) {
-            authError = "Não foi possível entrar com a conta Google."
+            FirebaseApp.initializeApp(this)
+        }
+        if (FirebaseApp.getApps(this).isEmpty()) {
+            isBusy = false
+            Log.e(TAG, "startGoogleSignIn aborted: FirebaseApp not initialized (missing google-services.json)")
+            authError = "Firebase não configurado no aplicativo."
             return
         }
 
         val webClientIdRes = resources.getIdentifier("default_web_client_id", "string", packageName)
         if (webClientIdRes == 0) {
-            authError = "Não foi possível entrar com a conta Google."
+            isBusy = false
+            Log.e(TAG, "startGoogleSignIn aborted: default_web_client_id string resource not found")
+            authError = "Configuração OAuth ausente (default_web_client_id)."
+            return
+        }
+
+        val playAvailability = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(this)
+        if (playAvailability != ConnectionResult.SUCCESS) {
+            isBusy = false
+            Log.e(TAG, "startGoogleSignIn aborted: Google Play Services unavailable (code=$playAvailability)")
+            authError = "Google Play Services indisponível (código $playAvailability)."
+            return
+        }
+
+        val webClientId = getString(webClientIdRes)
+        if (webClientId.isBlank()) {
+            isBusy = false
+            Log.e(TAG, "startGoogleSignIn aborted: default_web_client_id is blank")
+            authError = "Configuração OAuth inválida."
             return
         }
 
         isBusy = true
         authError = null
 
-        val gso = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
-            .requestIdToken(getString(webClientIdRes))
-            .requestEmail()
-            .build()
-
-        val client = GoogleSignIn.getClient(this, gso)
-        client.signOut().addOnCompleteListener {
+        try {
+            val client = GoogleSignIn.getClient(this, buildGoogleSignInOptions(webClientId))
+            Log.i(TAG, "Launching Google Sign-In account selector intent")
             googleSignInLauncher.launch(client.signInIntent)
+        } catch (e: Exception) {
+            isBusy = false
+            Log.e(TAG, "Failed to launch Google Sign-In intent: ${e.javaClass.simpleName}", e)
+            authError = "Erro ao abrir seletor de conta Google."
         }
     }
 
@@ -350,5 +433,9 @@ class MainActivity : ComponentActivity() {
         runCatching { startActivity(intent) }.onFailure {
             startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
         }
+    }
+
+    companion object {
+        private const val TAG = "HeGoogleAuth"
     }
 }
