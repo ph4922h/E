@@ -1,14 +1,19 @@
 package br.familia.e
 
+import android.Manifest
+import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import br.familia.e.data.DeviceStateStore
 import br.familia.e.data.HeProtocol
 import br.familia.e.data.PeerConnPhase
@@ -19,6 +24,7 @@ import br.familia.e.service.CallForegroundService
 import br.familia.e.service.HeConnectionService
 import br.familia.e.service.ScreenCaptureForegroundService
 import br.familia.e.telemetry.TelemetryReporter
+import br.familia.e.ui.FloatingConsentOverlay
 import br.familia.e.webrtc.HeWebRtcManager
 import br.familia.e.webrtc.WebRtcConfig
 import com.google.firebase.FirebaseApp
@@ -77,6 +83,7 @@ object HeSessionCoordinator {
     private lateinit var roomRepository: RoomRepository
     private lateinit var webRtcManager: HeWebRtcManager
     private lateinit var telemetryReporter: TelemetryReporter
+    private lateinit var floatingOverlay: FloatingConsentOverlay
 
     private const val REATTACH_DELAY_MS = 5_000L
     private const val NETWORK_REFRESH_THROTTLE_MS = 5_000L
@@ -103,6 +110,7 @@ object HeSessionCoordinator {
         roomRepository = RoomRepository()
         webRtcManager = HeWebRtcManager(appContext, roomRepository)
         telemetryReporter = TelemetryReporter(appContext, roomRepository)
+        floatingOverlay = FloatingConsentOverlay(appContext)
         ensureIncomingChannel()
         initialized = true
     }
@@ -115,8 +123,15 @@ object HeSessionCoordinator {
     fun setAppForeground(inForeground: Boolean) {
         appInForeground = inForeground
         if (inForeground && initialized) {
+            floatingOverlay.dismiss()
             cancelIncomingNotification()
         }
+    }
+
+    private fun canPresentFloatingOverlayNow(): Boolean {
+        if (!Settings.canDrawOverlays(appContext)) return false
+        val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        return km?.isKeyguardLocked != true
     }
 
     fun clearStatusNotice() {
@@ -275,6 +290,7 @@ object HeSessionCoordinator {
         detachListeners()
         telemetryReporter.stop()
         HeConnectionService.stop(appContext)
+        floatingOverlay.dismiss()
         cancelIncomingNotification()
         activeRoomCode = null
         activeUserUid = null
@@ -292,6 +308,7 @@ object HeSessionCoordinator {
         detachListeners()
         telemetryReporter.stop()
         HeConnectionService.stop(appContext)
+        floatingOverlay.dismiss()
         cancelIncomingNotification()
 
         val finalizeLocal = {
@@ -383,10 +400,17 @@ object HeSessionCoordinator {
             _uiState.update { it.copy(incomingMessage = signal) }
             if (!appInForeground) {
                 val sender = _uiState.value.hostName.ifBlank { "H" }
-                postIncomingNotification("Mensagem de $sender", text.take(100))
+                if (canPresentFloatingOverlayNow()) {
+                    floatingOverlay.showMessage(sender, text) {
+                        acknowledgeMessage(appContext)
+                    }
+                } else {
+                    postIncomingNotification("Mensagem de $sender", text.take(100))
+                }
             }
         } else {
             _uiState.update { it.copy(incomingMessage = null) }
+            floatingOverlay.dismiss()
             cancelIncomingNotificationIfIdle()
         }
     }
@@ -396,6 +420,7 @@ object HeSessionCoordinator {
         val roomCode = activeRoomCode ?: return
         val msg = _uiState.value.incomingMessage ?: return
         _uiState.update { it.copy(incomingMessage = null) }
+        floatingOverlay.dismiss()
         cancelIncomingNotificationIfIdle()
 
         roomRepository.writeSignal(
@@ -418,6 +443,7 @@ object HeSessionCoordinator {
             activeCallSignal = null
             stopCallInternal(notifyRemote = false)
             _uiState.update { it.copy(incomingCallRequest = null) }
+            floatingOverlay.dismiss()
             cancelIncomingNotificationIfIdle()
             return
         }
@@ -428,15 +454,50 @@ object HeSessionCoordinator {
             !signal.offerSdp.isNullOrBlank()
 
         if (isIncomingRing) {
+            val isSamePending = activeCallSignal == signal && _uiState.value.incomingCallRequest != null
             activeCallSignal = signal
             _uiState.update { it.copy(incomingCallRequest = signal) }
-            if (!appInForeground && signal.type == HeProtocol.TYPE_VIDEO_CALL) {
+            if (!appInForeground && !isSamePending) {
                 val sender = _uiState.value.hostName.ifBlank { "H" }
-                postIncomingNotification(
-                    "Chamada de vídeo de $sender",
-                    "Toque para responder."
-                )
+                if (canPresentFloatingOverlayNow()) {
+                    val isVideo = signal.type == HeProtocol.TYPE_VIDEO_CALL
+                    val isTwoWay = WebRtcConfig.offerIsTwoWay(signal.offerSdp)
+                    floatingOverlay.showCallRequest(
+                        senderName = sender,
+                        isVideo = isVideo,
+                        isTwoWay = isTwoWay,
+                        onConfirm = { onOverlayCallConfirmed(signal) },
+                        onCancel = { rejectIncomingCall(appContext) }
+                    )
+                } else if (signal.type == HeProtocol.TYPE_VIDEO_CALL) {
+                    postIncomingNotification(
+                        "Chamada de vídeo de $sender",
+                        "Toque para responder."
+                    )
+                }
             }
+        }
+    }
+
+    private fun onOverlayCallConfirmed(signal: SignalDoc) {
+        val micGranted = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        val needsCamera = signal.type == HeProtocol.TYPE_VIDEO_CALL
+        val camGranted = !needsCamera || ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (micGranted && camGranted) {
+            acceptIncomingCallWithPermissions(appContext)
+        } else {
+            // Caso a permissão tenha sido revogada manualmente nos ajustes, traz a tela para re-autorizar
+            val openMain = Intent(appContext, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            runCatching { appContext.startActivity(openMain) }
         }
     }
 
@@ -446,6 +507,7 @@ object HeSessionCoordinator {
         val req = _uiState.value.incomingCallRequest ?: activeCallSignal ?: return
         activeCallSignal = null
         _uiState.update { it.copy(incomingCallRequest = null) }
+        floatingOverlay.dismiss()
         cancelIncomingNotificationIfIdle()
 
         roomRepository.writeSignal(
@@ -574,7 +636,7 @@ object HeSessionCoordinator {
         }
 
         // H solicitou a tela: dispara diretamente o diálogo nativo oficial do Android (MediaProjection)
-        // sem criar pop-up/notificação própria duplicada do E.
+        // sem abrir o app E (via Activity proxy transparente quando em segundo plano com overlay).
         if (signal.type == HeProtocol.TYPE_SCREEN_SHARE &&
             signal.status == HeProtocol.SIGNAL_STATUS_RINGING &&
             signal.toUid == myUid
@@ -586,6 +648,13 @@ object HeSessionCoordinator {
                     incomingScreenRequest = signal,
                     screenLaunchRequestSeq = if (isSamePending) it.screenLaunchRequestSeq else it.screenLaunchRequestSeq + 1L
                 )
+            }
+            if (!appInForeground && !isSamePending && canPresentFloatingOverlayNow()) {
+                runCatching {
+                    appContext.startActivity(ScreenProjectionProxyActivity.createIntent(appContext))
+                }.onFailure { e ->
+                    Log.w(TAG, "Unable to open ScreenProjectionProxyActivity from background: ${e.message}")
+                }
             }
             return
         }
@@ -630,14 +699,27 @@ object HeSessionCoordinator {
      * Inicia a transmissão de tela somente APÓS novo MediaProjection RESULT_OK do Android.
      * Nunca reutiliza permissão salva em SharedPreferences.
      */
-    fun startScreenShareWithProjection(context: Context, projectionData: Intent) {
+    fun startScreenShareWithProjection(
+        context: Context,
+        projectionData: Intent,
+        onServiceReady: (() -> Unit)? = null
+    ) {
         ensureInitialized(context)
-        val roomCode = activeRoomCode ?: return
-        val myUid = activeUserUid ?: return
+        val roomCode = activeRoomCode ?: run {
+            onServiceReady?.invoke()
+            return
+        }
+        val myUid = activeUserUid ?: run {
+            onServiceReady?.invoke()
+            return
+        }
         val req = pendingScreenRequestSignal ?: _uiState.value.incomingScreenRequest
         val peerUid = req?.fromUid?.takeIf { it.isNotBlank() && it != myUid }
             ?: _uiState.value.hostUid.takeIf { it.isNotBlank() && it != myUid }
-            ?: return
+            ?: run {
+                onServiceReady?.invoke()
+                return
+            }
 
         pendingScreenRequestSignal = null
         activeScreenSignal = SignalDoc(
@@ -658,6 +740,7 @@ object HeSessionCoordinator {
 
         // Android 14/15: iniciar ForegroundService mediaProjection ANTES de getMediaProjection()
         ScreenCaptureForegroundService.startAndAwait(appContext) { ready ->
+            onServiceReady?.invoke()
             if (!ready) {
                 _uiState.update {
                     it.copy(

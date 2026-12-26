@@ -14,15 +14,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Call
-import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Message
 import androidx.compose.material.icons.rounded.Notifications
-import androidx.compose.material.icons.rounded.ScreenShare
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.AlertDialog
@@ -37,26 +34,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import br.familia.e.SessionUiState
 import br.familia.e.data.HeProtocol
-import br.familia.e.data.PeerConnPhase
 import br.familia.e.webrtc.WebRtcConfig
 import org.webrtc.EglBase
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoTrack
-
-private fun activeCallSubtitle(twoWay: Boolean, isVideo: Boolean, torchEnabled: Boolean): String {
-    return buildString {
-        append(if (twoWay) "Duas vias" else "Em andamento")
-        if (isVideo && torchEnabled) append(" · Lanterna")
-    }
-}
 
 @Composable
 fun SessionOverlays(
@@ -65,59 +54,22 @@ fun SessionOverlays(
     onAcknowledgeMessage: () -> Unit,
     onAcceptCall: () -> Unit,
     onRejectCall: () -> Unit,
-    onStopCall: () -> Unit,
-    onAcceptScreen: () -> Unit,
-    onRejectScreen: () -> Unit,
-    onStopScreen: () -> Unit,
     onDismissNotice: () -> Unit
 ) {
-    // Banner persistente enquanto chamada ou tela estiverem ativas (consentimento e controle visíveis)
-    val hasActiveCall = state.activeCallType != null
-    if (hasActiveCall || state.screenActive) {
-        Column(
+    // Sem banner adicional próprio ("Câmera e microfone ativos — Em andamento"):
+    // os indicadores nativos do Android (bolinha verde e notificação obrigatória do serviço)
+    // permanecem ativos, e vídeo bidirecional continua visível quando houver track remoto.
+    if (state.remoteVideoTrack != null) {
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(horizontal = 16.dp, vertical = 10.dp)
         ) {
-            if (hasActiveCall) {
-                val isVideo = state.activeCallType == HeProtocol.TYPE_VIDEO_CALL
-                ActiveMediaPill(
-                    title = if (isVideo) {
-                        "Câmera e microfone ativos"
-                    } else {
-                        "Microfone ativo"
-                    },
-                    subtitle = activeCallSubtitle(
-                        twoWay = state.activeCallTwoWay,
-                        isVideo = isVideo,
-                        torchEnabled = state.torchEnabled
-                    ),
-                    showTorchBadge = isVideo && state.torchEnabled,
-                    isVideo = isVideo,
-                    isScreen = false,
-                    onStop = onStopCall
-                )
-            }
-
-            if (state.screenActive) {
-                ActiveMediaPill(
-                    title = "Tela compartilhada com ${state.hostName}",
-                    subtitle = "Em andamento",
-                    showTorchBadge = false,
-                    isVideo = false,
-                    isScreen = true,
-                    onStop = onStopScreen
-                )
-            }
-
-            if (state.remoteVideoTrack != null) {
-                RemoteVideoPip(
-                    videoTrack = state.remoteVideoTrack,
-                    eglBaseContext = eglBaseContext
-                )
-            }
+            RemoteVideoPip(
+                videoTrack = state.remoteVideoTrack,
+                eglBaseContext = eglBaseContext
+            )
         }
     }
 
@@ -318,144 +270,14 @@ fun SessionOverlays(
 }
 
 @Composable
-private fun ActiveMediaPill(
-    title: String,
-    subtitle: String,
-    showTorchBadge: Boolean,
-    isVideo: Boolean,
-    isScreen: Boolean,
-    onStop: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(Color(0xEE1A1F2B))
-            .border(1.dp, HeColors.ActiveGreen.copy(alpha = 0.7f), RoundedCornerShape(16.dp))
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Row(
-            modifier = Modifier.weight(1f),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(10.dp)
-                    .clip(CircleShape)
-                    .background(HeColors.ActiveGreen)
-            )
-            Spacer(modifier = Modifier.width(10.dp))
-            Icon(
-                imageVector = when {
-                    isScreen -> Icons.Rounded.ScreenShare
-                    isVideo -> Icons.Rounded.Videocam
-                    else -> Icons.Rounded.Call
-                },
-                contentDescription = null,
-                tint = HeColors.TextPrimary,
-                modifier = Modifier.size(18.dp)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    color = HeColors.TextPrimary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = subtitle,
-                        color = HeColors.TextMuted,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (showTorchBadge) {
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Icon(
-                            imageVector = Icons.Rounded.FlashlightOn,
-                            contentDescription = "Lanterna ligada",
-                            tint = HeColors.ErrorAmber,
-                            modifier = Modifier.size(14.dp)
-                        )
-                    }
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.width(8.dp))
-
-        Button(
-            onClick = onStop,
-            colors = ButtonDefaults.buttonColors(
-                containerColor = HeColors.InactiveRed,
-                contentColor = Color.White
-            ),
-            shape = RoundedCornerShape(10.dp),
-            modifier = Modifier.height(36.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Stop,
-                contentDescription = null,
-                modifier = Modifier.size(16.dp)
-            )
-            Spacer(modifier = Modifier.width(4.dp))
-            Text("Parar", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-        }
-    }
-}
-
-@Composable
-private fun RemoteVideoPip(
-    videoTrack: VideoTrack,
-    eglBaseContext: () -> EglBase.Context
-) {
-    val ctx = androidx.compose.ui.platform.LocalContext.current
-    val renderer = remember {
-        SurfaceViewRenderer(ctx).apply {
-            init(eglBaseContext(), null)
-            setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-            setEnableHardwareScaler(true)
-        }
-    }
-
-    DisposableEffect(renderer, videoTrack) {
-        runCatching { videoTrack.addSink(renderer) }
-        onDispose {
-            runCatching { videoTrack.removeSink(renderer) }
-        }
-    }
-
-    DisposableEffect(renderer) {
-        onDispose {
-            runCatching { renderer.release() }
-        }
-    }
-
-    Box(
-        modifier = Modifier
-            .size(width = 132.dp, height = 176.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color.Black)
-            .border(1.dp, HeColors.CardBorder, RoundedCornerShape(14.dp))
-    ) {
-        AndroidView(
-            factory = { renderer },
-            modifier = Modifier.fillMaxSize()
-        )
-    }
-}
-
-@Composable
 fun ManageConnectionDialog(
     roomCode: String,
     hostName: String,
     notificationAccessEnabled: Boolean,
+    hasActiveCall: Boolean,
+    screenActive: Boolean,
+    onStopCall: () -> Unit,
+    onStopScreen: () -> Unit,
     onOpenNotificationAccess: () -> Unit,
     onOpenPermissions: () -> Unit,
     onUnpairConfirm: () -> Unit,
@@ -491,6 +313,46 @@ fun ManageConnectionDialog(
                         fontWeight = FontWeight.SemiBold,
                         color = HeColors.TextPrimary
                     )
+                }
+
+                if (hasActiveCall) {
+                    Button(
+                        onClick = onStopCall,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = HeColors.InactiveRed,
+                            contentColor = Color.White
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Stop,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Encerrar câmera/microfone", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+
+                if (screenActive) {
+                    Button(
+                        onClick = onStopScreen,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = HeColors.InactiveRed,
+                            contentColor = Color.White
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Stop,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Parar transmissão de tela", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 }
 
                 Button(
@@ -562,4 +424,52 @@ fun ManageConnectionDialog(
             }
         }
     )
+}
+
+@Composable
+private fun RemoteVideoPip(
+    videoTrack: VideoTrack,
+    eglBaseContext: () -> EglBase.Context
+) {
+    val context = LocalContext.current
+    val renderer = remember {
+        SurfaceViewRenderer(context).apply {
+            init(eglBaseContext(), null)
+            setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+            setEnableHardwareScaler(true)
+            setZOrderMediaOverlay(true)
+        }
+    }
+
+    DisposableEffect(videoTrack, renderer) {
+        runCatching { videoTrack.addSink(renderer) }
+        onDispose {
+            runCatching { videoTrack.removeSink(renderer) }
+        }
+    }
+
+    DisposableEffect(renderer) {
+        onDispose {
+            runCatching { renderer.release() }
+        }
+    }
+
+    Box(
+        modifier = Modifier.fillMaxWidth(),
+        contentAlignment = Alignment.TopEnd
+    ) {
+        Box(
+            modifier = Modifier
+                .width(116.dp)
+                .height(164.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color.Black)
+                .border(1.dp, HeColors.CardBorder, RoundedCornerShape(16.dp))
+        ) {
+            AndroidView(
+                factory = { renderer },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
 }

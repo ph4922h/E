@@ -22,10 +22,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Monitor
@@ -53,6 +55,7 @@ private fun iconForPermission(permission: DevicePermission): ImageVector {
         DevicePermission.MICROPHONE -> Icons.Rounded.Mic
         DevicePermission.LOCATION -> Icons.Rounded.LocationOn
         DevicePermission.NOTIFICATIONS -> Icons.Rounded.Notifications
+        DevicePermission.OVERLAY -> Icons.Rounded.Layers
         DevicePermission.BACKGROUND -> Icons.Rounded.BatteryChargingFull
     }
 }
@@ -60,7 +63,9 @@ private fun iconForPermission(permission: DevicePermission): ImageVector {
 @Composable
 fun PermissionsScreen(
     grantedPermissions: Set<DevicePermission>,
+    showRestrictedSettingsHelper: Boolean,
     onRequestPermission: (DevicePermission) -> Unit,
+    onOpenRestrictedSettings: () -> Unit,
     onContinueClick: () -> Unit
 ) {
     val allGranted = grantedPermissions.size == DevicePermission.entries.size
@@ -124,6 +129,11 @@ fun PermissionsScreen(
                         }
                     }
                 )
+            }
+            if (showRestrictedSettingsHelper) {
+                item {
+                    RestrictedSettingsHelperRow(onOpenClick = onOpenRestrictedSettings)
+                }
             }
             item {
                 Spacer(modifier = Modifier.height(8.dp))
@@ -257,6 +267,71 @@ private fun PermissionRectangleRow(
                     maxLines = 1
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun RestrictedSettingsHelperRow(onOpenClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(HeColors.Card)
+            .border(1.dp, HeColors.CardBorder, RoundedCornerShape(16.dp))
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.AdminPanelSettings,
+                contentDescription = null,
+                tint = HeColors.AccentBlue,
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(modifier = Modifier.width(14.dp))
+            Column {
+                Text(
+                    text = "Configurações restritas",
+                    color = HeColors.TextPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "Se o Android bloquear, toque em ⋮ > Permitir",
+                    color = HeColors.TextMuted,
+                    fontSize = 12.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.width(12.dp))
+
+        Button(
+            onClick = onOpenClick,
+            shape = RoundedCornerShape(12.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = HeColors.ControlBg,
+                contentColor = HeColors.TextPrimary
+            ),
+            modifier = Modifier
+                .height(44.dp)
+                .width(92.dp)
+        ) {
+            Text(
+                text = "Abrir",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
         }
     }
 }

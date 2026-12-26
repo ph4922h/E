@@ -105,9 +105,9 @@ class CallForegroundService : Service() {
         )
 
         val title = if (includeCamera) {
-            "Câmera e microfone ativos com H"
+            "Câmera e microfone"
         } else {
-            "Microfone ativo com H"
+            "Microfone"
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -117,6 +117,7 @@ class CallForegroundService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
+            .setShowWhen(false)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(openPending)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Encerrar", stopPending)

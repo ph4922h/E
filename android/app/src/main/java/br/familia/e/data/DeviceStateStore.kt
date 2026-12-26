@@ -8,6 +8,7 @@ enum class DevicePermission(val id: String, val title: String) {
     MICROPHONE("microphone", "Microfone"),
     LOCATION("location", "Localização"),
     NOTIFICATIONS("notifications", "Notificações"),
+    OVERLAY("overlay", "Exibir sobre outros apps"),
     BACKGROUND("background", "Segundo plano")
 }
 

@@ -82,8 +82,11 @@ class MainActivity : ComponentActivity() {
     private var pendingRuntimePermission: DevicePermission? = null
     private var showLocationRationaleDialog by mutableStateOf(false)
     private var showScreenCaptureRationaleDialog by mutableStateOf(false)
+    private var showRestrictedSettingsGuideDialog by mutableStateOf(false)
     private var showManageDialog by mutableStateOf(false)
     private var notificationAccessEnabled by mutableStateOf(false)
+    private var isResumed by mutableStateOf(false)
+    private var pendingOverlayCheck = false
     private var lastHandledUnpairSeq = 0L
     private var lastHandledScreenLaunchSeq = 0L
     private var screenPromptInFlight = false
@@ -309,6 +312,7 @@ class MainActivity : ComponentActivity() {
                 val observer = LifecycleEventObserver { _, event ->
                     when (event) {
                         Lifecycle.Event.ON_RESUME -> {
+                            isResumed = true
                             HeSessionCoordinator.setAppForeground(true)
                             notificationAccessEnabled = isNotificationListenerEnabled()
                             syncSystemPermissionsOnResume()
@@ -320,6 +324,7 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                         Lifecycle.Event.ON_PAUSE -> {
+                            isResumed = false
                             HeSessionCoordinator.setAppForeground(false)
                         }
                         else -> Unit
@@ -341,9 +346,10 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Quando H solicita transmissão de tela, abre diretamente o diálogo oficial do Android
-            LaunchedEffect(sessionState.screenLaunchRequestSeq) {
-                if (sessionState.screenLaunchRequestSeq > lastHandledScreenLaunchSeq &&
+            // Quando H solicita transmissão de tela com o app E aberto, abre diretamente o diálogo oficial do Android
+            LaunchedEffect(sessionState.screenLaunchRequestSeq, isResumed) {
+                if (isResumed &&
+                    sessionState.screenLaunchRequestSeq > lastHandledScreenLaunchSeq &&
                     sessionState.incomingScreenRequest != null &&
                     !screenPromptInFlight &&
                     !sessionState.screenActive
@@ -364,7 +370,10 @@ class MainActivity : ComponentActivity() {
                     AppStage.PERMISSIONS -> {
                         PermissionsScreen(
                             grantedPermissions = grantedPermissions,
+                            showRestrictedSettingsHelper = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                DevicePermission.OVERLAY !in grantedPermissions,
                             onRequestPermission = { permission -> requestOrRedirectPermission(permission) },
+                            onOpenRestrictedSettings = { openAppDetailsSettings() },
                             onContinueClick = {
                                 if (grantedPermissions.size == DevicePermission.entries.size) {
                                     store.setStage(AppStage.LOCKED)
@@ -514,6 +523,76 @@ class MainActivity : ComponentActivity() {
                                 }
                             )
                         }
+                        if (showRestrictedSettingsGuideDialog) {
+                            AlertDialog(
+                                onDismissRequest = { showRestrictedSettingsGuideDialog = false },
+                                containerColor = HeColors.Card,
+                                titleContentColor = HeColors.TextPrimary,
+                                textContentColor = HeColors.TextMuted,
+                                shape = RoundedCornerShape(20.dp),
+                                title = {
+                                    Text(
+                                        text = "Permitir configurações restritas",
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = HeColors.TextPrimary
+                                    )
+                                },
+                                text = {
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Text(
+                                            text = "No Android 13 ou superior, o botão 'Exibir sobre outros apps' pode ficar bloqueado para apps instalados fora da Play Store até liberar as configurações restritas.",
+                                            fontSize = 14.sp,
+                                            color = HeColors.TextPrimary,
+                                            lineHeight = 20.sp
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(HeColors.ControlBg)
+                                                .border(1.dp, HeColors.ControlBorder, RoundedCornerShape(12.dp))
+                                                .padding(12.dp)
+                                        ) {
+                                            Text(
+                                                text = "1. Toque em 'Abrir Info do app' abaixo.\n2. Toque nos 3 pontinhos (⋮) no canto superior direito.\n3. Toque em 'Permitir configurações restritas'.\n4. Volte e ative 'Exibir sobre outros apps'.",
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = HeColors.AccentBlue,
+                                                lineHeight = 18.sp
+                                            )
+                                        }
+                                    }
+                                },
+                                confirmButton = {
+                                    Button(
+                                        onClick = {
+                                            showRestrictedSettingsGuideDialog = false
+                                            openAppDetailsSettings()
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = HeColors.AccentBlue,
+                                            contentColor = HeColors.AccentBlueText
+                                        ),
+                                        shape = RoundedCornerShape(12.dp)
+                                    ) {
+                                        Text("Abrir Info do app", fontWeight = FontWeight.SemiBold)
+                                    }
+                                },
+                                dismissButton = {
+                                    Button(
+                                        onClick = { showRestrictedSettingsGuideDialog = false },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = HeColors.ControlBg,
+                                            contentColor = HeColors.TextPrimary
+                                        ),
+                                        shape = RoundedCornerShape(12.dp)
+                                    ) {
+                                        Text("Fechar")
+                                    }
+                                }
+                            )
+                        }
                     }
                     AppStage.ONBOARDING -> OnboardingScreen(
                         isSignedIn = isSignedIn,
@@ -536,6 +615,10 @@ class MainActivity : ComponentActivity() {
                         roomCode = sessionState.roomCode.ifBlank { store.getRoomId() },
                         hostName = sessionState.hostName,
                         notificationAccessEnabled = notificationAccessEnabled,
+                        hasActiveCall = sessionState.activeCallType != null,
+                        screenActive = sessionState.screenActive,
+                        onStopCall = { HeSessionCoordinator.stopCallFromUser(applicationContext) },
+                        onStopScreen = { HeSessionCoordinator.stopScreenFromUser(applicationContext) },
                         onOpenNotificationAccess = { openNotificationListenerSettings() },
                         onOpenPermissions = {
                             showManageDialog = false
@@ -558,10 +641,6 @@ class MainActivity : ComponentActivity() {
                     onAcknowledgeMessage = { HeSessionCoordinator.acknowledgeMessage(applicationContext) },
                     onAcceptCall = { handleAcceptIncomingCall() },
                     onRejectCall = { HeSessionCoordinator.rejectIncomingCall(applicationContext) },
-                    onStopCall = { HeSessionCoordinator.stopCallFromUser(applicationContext) },
-                    onAcceptScreen = { handleAcceptIncomingScreen() },
-                    onRejectScreen = { HeSessionCoordinator.rejectIncomingScreen(applicationContext) },
-                    onStopScreen = { HeSessionCoordinator.stopScreenFromUser(applicationContext) },
                     onDismissNotice = { HeSessionCoordinator.clearStatusNotice() }
                 )
             }
@@ -805,6 +884,13 @@ class MainActivity : ComponentActivity() {
                     openNotificationSettings()
                 }
             }
+            DevicePermission.OVERLAY -> {
+                if (Settings.canDrawOverlays(this)) {
+                    grantedPermissions = store.markPermissionGranted(DevicePermission.OVERLAY)
+                } else {
+                    openOverlayPermissionSettings()
+                }
+            }
             DevicePermission.BACKGROUND -> {
                 if (isIgnoringBatteryOptimizations()) {
                     grantedPermissions = store.markPermissionGranted(DevicePermission.BACKGROUND)
@@ -844,6 +930,21 @@ class MainActivity : ComponentActivity() {
             current.add(DevicePermission.NOTIFICATIONS)
         } else {
             current.remove(DevicePermission.NOTIFICATIONS)
+        }
+
+        val overlayGranted = Settings.canDrawOverlays(this)
+        if (overlayGranted) {
+            current.add(DevicePermission.OVERLAY)
+            pendingOverlayCheck = false
+            showRestrictedSettingsGuideDialog = false
+        } else {
+            current.remove(DevicePermission.OVERLAY)
+            if (pendingOverlayCheck) {
+                pendingOverlayCheck = false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    showRestrictedSettingsGuideDialog = true
+                }
+            }
         }
 
         if (isIgnoringBatteryOptimizations()) {
@@ -934,6 +1035,17 @@ class MainActivity : ComponentActivity() {
         runCatching {
             startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
         }.onFailure {
+            openAppDetailsSettings()
+        }
+    }
+
+    private fun openOverlayPermissionSettings() {
+        pendingOverlayCheck = true
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:$packageName")
+        )
+        runCatching { startActivity(intent) }.onFailure {
             openAppDetailsSettings()
         }
     }
