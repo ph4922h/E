@@ -9,3 +9,4 @@ coverage/
 *.keystore
 *.jks
 *.p12
+android_keystore_base64.txt
