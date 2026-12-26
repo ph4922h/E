@@ -51,14 +51,10 @@ import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoTrack
 
-private fun phaseLabel(phase: PeerConnPhase): String {
-    return when (phase) {
-        PeerConnPhase.CONNECTING -> "Conectando…"
-        PeerConnPhase.CONNECTED -> "Conectado"
-        PeerConnPhase.RECONNECTING -> "Reconectando…"
-        PeerConnPhase.FAILED -> "Falha P2P"
-        PeerConnPhase.CLOSED -> "Encerrado"
-        PeerConnPhase.IDLE -> "Ativo"
+private fun activeCallSubtitle(twoWay: Boolean, isVideo: Boolean, torchEnabled: Boolean): String {
+    return buildString {
+        append(if (twoWay) "Duas vias" else "Em andamento")
+        if (isVideo && torchEnabled) append(" · Lanterna")
     }
 }
 
@@ -93,11 +89,11 @@ fun SessionOverlays(
                     } else {
                         "Microfone ativo"
                     },
-                    subtitle = buildString {
-                        append(phaseLabel(state.callPhase))
-                        if (state.activeCallTwoWay) append(" · Duas vias")
-                        if (isVideo && state.torchEnabled) append(" · Lanterna")
-                    },
+                    subtitle = activeCallSubtitle(
+                        twoWay = state.activeCallTwoWay,
+                        isVideo = isVideo,
+                        torchEnabled = state.torchEnabled
+                    ),
                     showTorchBadge = isVideo && state.torchEnabled,
                     isVideo = isVideo,
                     isScreen = false,
@@ -108,7 +104,7 @@ fun SessionOverlays(
             if (state.screenActive) {
                 ActiveMediaPill(
                     title = "Tela compartilhada com ${state.hostName}",
-                    subtitle = phaseLabel(state.screenPhase),
+                    subtitle = "Em andamento",
                     showTorchBadge = false,
                     isVideo = false,
                     isScreen = true,
@@ -274,90 +270,14 @@ fun SessionOverlays(
         )
     }
 
-    // Diálogo de consentimento para transmissão de tela (signals/screen)
-    val screenReq = state.incomingScreenRequest
-    if (screenReq != null && state.incomingMessage == null && state.incomingCallRequest == null) {
-        AlertDialog(
-            onDismissRequest = onRejectScreen,
-            containerColor = HeColors.Card,
-            titleContentColor = HeColors.TextPrimary,
-            textContentColor = HeColors.TextMuted,
-            shape = RoundedCornerShape(22.dp),
-            icon = {
-                Icon(
-                    imageVector = Icons.Rounded.ScreenShare,
-                    contentDescription = null,
-                    tint = HeColors.AccentBlue,
-                    modifier = Modifier.size(28.dp)
-                )
-            },
-            title = {
-                Text(
-                    text = "${state.hostName} pediu a tela",
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = HeColors.TextPrimary
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "Ao permitir, o Android abrirá o aviso oficial de transmissão de tela.",
-                        fontSize = 14.sp,
-                        color = HeColors.TextPrimary,
-                        lineHeight = 20.sp
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(HeColors.ControlBg)
-                            .border(1.dp, HeColors.ControlBorder, RoundedCornerShape(12.dp))
-                            .padding(12.dp)
-                    ) {
-                        Text(
-                            text = "No campo 'Escopo' da próxima janela, escolha:\n👉 'Compartilhar a tela inteira'\n(Não selecione 'um único app')",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = HeColors.AccentBlue,
-                            lineHeight = 18.sp
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = onAcceptScreen,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = HeColors.ActiveGreen,
-                        contentColor = Color.White
-                    ),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("Permitir", fontWeight = FontWeight.SemiBold)
-                }
-            },
-            dismissButton = {
-                Button(
-                    onClick = onRejectScreen,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = HeColors.ControlBg,
-                        contentColor = HeColors.TextPrimary
-                    ),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("Recusar")
-                }
-            }
-        )
-    }
+    // Transmissão de tela usa diretamente o diálogo nativo oficial do Android (MediaProjection),
+    // sem confirmação própria duplicada do E.
 
-    // Aviso honesto de status/erro (quando não há modal de maior prioridade aberto)
+    // Aviso pontual apenas para eventos críticos reais (ex.: encerramento de vínculo por H)
     val notice = state.statusNotice
     if (!notice.isNullOrBlank() &&
         state.incomingMessage == null &&
-        state.incomingCallRequest == null &&
-        state.incomingScreenRequest == null
+        state.incomingCallRequest == null
     ) {
         AlertDialog(
             onDismissRequest = onDismissNotice,

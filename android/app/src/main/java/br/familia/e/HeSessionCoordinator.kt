@@ -5,6 +5,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import br.familia.e.data.DeviceStateStore
@@ -14,11 +16,15 @@ import br.familia.e.data.RoomRepository
 import br.familia.e.data.RoomState
 import br.familia.e.data.SignalDoc
 import br.familia.e.service.CallForegroundService
+import br.familia.e.service.HeConnectionService
 import br.familia.e.service.ScreenCaptureForegroundService
 import br.familia.e.telemetry.TelemetryReporter
 import br.familia.e.webrtc.HeWebRtcManager
 import br.familia.e.webrtc.WebRtcConfig
+import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -44,7 +50,8 @@ data class SessionUiState(
     val torchEnabled: Boolean = false,
     val cameraFacing: String = "back",
     val statusNotice: String? = null,
-    val unpairEventSeq: Long = 0L
+    val unpairEventSeq: Long = 0L,
+    val screenLaunchRequestSeq: Long = 0L
 )
 
 /**
@@ -71,12 +78,18 @@ object HeSessionCoordinator {
     private lateinit var webRtcManager: HeWebRtcManager
     private lateinit var telemetryReporter: TelemetryReporter
 
+    private const val REATTACH_DELAY_MS = 5_000L
+    private const val NETWORK_REFRESH_THROTTLE_MS = 5_000L
+
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var activeRoomCode: String? = null
     private var activeUserUid: String? = null
     private var roomListener: ListenerRegistration? = null
     private var messageListener: ListenerRegistration? = null
     private var callListener: ListenerRegistration? = null
     private var screenListener: ListenerRegistration? = null
+    private var listenerReattachScheduled = false
+    private var lastNetworkRefreshAtMs = 0L
 
     private var activeCallSignal: SignalDoc? = null
     private var activeScreenSignal: SignalDoc? = null
@@ -116,10 +129,54 @@ object HeSessionCoordinator {
     }
 
     @Synchronized
-    fun startSession(context: Context, roomCode: String, user: FirebaseUser) {
+    fun restoreSessionIfPaired(context: Context, startService: Boolean = true) {
+        ensureInitialized(context)
+        runCatching {
+            if (FirebaseApp.getApps(appContext).isEmpty()) {
+                FirebaseApp.initializeApp(appContext)
+            }
+        }
+        val user = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull() ?: return
+        val roomCode = store.getRoomId().trim()
+        if (roomCode.isEmpty()) return
+        startSession(appContext, roomCode, user, startConnectionService = startService)
+    }
+
+    @Synchronized
+    fun onNetworkAvailable(context: Context) {
+        ensureInitialized(context)
+        val now = System.currentTimeMillis()
+        if (now - lastNetworkRefreshAtMs < NETWORK_REFRESH_THROTTLE_MS) return
+        lastNetworkRefreshAtMs = now
+
+        runCatching {
+            FirebaseFirestore.getInstance(HeProtocol.FIRESTORE_DATABASE_ID).enableNetwork()
+        }
+
+        val roomCode = activeRoomCode ?: store.getRoomId().trim().takeIf { it.isNotEmpty() }
+        val user = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
+        if (roomCode != null && user != null) {
+            if (roomListener == null || messageListener == null || callListener == null || screenListener == null) {
+                attachListeners(roomCode, user.uid)
+            }
+            telemetryReporter.publishNow()
+        }
+    }
+
+    @Synchronized
+    fun startSession(
+        context: Context,
+        roomCode: String,
+        user: FirebaseUser,
+        startConnectionService: Boolean = true
+    ) {
         ensureInitialized(context)
         val normalized = roomRepository.normalizeRoomCode(roomCode)
         if (normalized.isBlank()) return
+
+        if (startConnectionService) {
+            HeConnectionService.start(appContext)
+        }
 
         if (activeRoomCode == normalized && activeUserUid == user.uid && roomListener != null) {
             telemetryReporter.publishNow()
@@ -141,13 +198,20 @@ object HeSessionCoordinator {
         }
 
         telemetryReporter.start(normalized, user.uid)
+        attachListeners(normalized, user.uid)
+    }
+
+    private fun attachListeners(normalized: String, myUid: String) {
+        detachListeners()
+        listenerReattachScheduled = false
 
         // 1. Listener da sala (pareamento / desvinculação iniciada por H)
         roomListener = roomRepository.subscribeRoom(
             roomCode = normalized,
-            onRoom = { room -> handleRoomUpdate(room, user.uid) },
+            onRoom = { room -> handleRoomUpdate(room, myUid) },
             onError = { err ->
                 Log.w(TAG, "Room listener error: ${err.message}")
+                scheduleSilentReattach()
             }
         )
 
@@ -155,22 +219,52 @@ object HeSessionCoordinator {
         messageListener = roomRepository.subscribeSignal(
             roomCode = normalized,
             channel = HeProtocol.SIGNAL_MESSAGE,
-            onSignal = { signal -> handleMessageSignal(signal, user.uid) }
+            onSignal = { signal -> handleMessageSignal(signal, myUid) },
+            onError = { err ->
+                Log.w(TAG, "Message listener error: ${err.message}")
+                scheduleSilentReattach()
+            }
         )
 
         // 3. Listener de microfone e câmera (signals/call)
         callListener = roomRepository.subscribeSignal(
             roomCode = normalized,
             channel = HeProtocol.SIGNAL_CALL,
-            onSignal = { signal -> handleCallSignal(signal, user.uid) }
+            onSignal = { signal -> handleCallSignal(signal, myUid) },
+            onError = { err ->
+                Log.w(TAG, "Call listener error: ${err.message}")
+                scheduleSilentReattach()
+            }
         )
 
         // 4. Listener de transmissão de tela (signals/screen)
         screenListener = roomRepository.subscribeSignal(
             roomCode = normalized,
             channel = HeProtocol.SIGNAL_SCREEN,
-            onSignal = { signal -> handleScreenSignal(signal, user.uid) }
+            onSignal = { signal -> handleScreenSignal(signal, myUid) },
+            onError = { err ->
+                Log.w(TAG, "Screen listener error: ${err.message}")
+                scheduleSilentReattach()
+            }
         )
+    }
+
+    private fun scheduleSilentReattach() {
+        if (listenerReattachScheduled) return
+        val roomCode = activeRoomCode ?: return
+        val myUid = activeUserUid ?: return
+        listenerReattachScheduled = true
+        mainHandler.postDelayed({
+            synchronized(this) {
+                listenerReattachScheduled = false
+                if (activeRoomCode == roomCode && activeUserUid == myUid) {
+                    runCatching {
+                        FirebaseFirestore.getInstance(HeProtocol.FIRESTORE_DATABASE_ID).enableNetwork()
+                    }
+                    attachListeners(roomCode, myUid)
+                }
+            }
+        }, REATTACH_DELAY_MS)
     }
 
     @Synchronized
@@ -180,6 +274,7 @@ object HeSessionCoordinator {
         stopScreenInternal(notifyRemote = false)
         detachListeners()
         telemetryReporter.stop()
+        HeConnectionService.stop(appContext)
         cancelIncomingNotification()
         activeRoomCode = null
         activeUserUid = null
@@ -196,6 +291,7 @@ object HeSessionCoordinator {
         stopScreenInternal(notifyRemote = false)
         detachListeners()
         telemetryReporter.stop()
+        HeConnectionService.stop(appContext)
         cancelIncomingNotification()
 
         val finalizeLocal = {
@@ -246,6 +342,7 @@ object HeSessionCoordinator {
             stopScreenInternal(notifyRemote = false)
             detachListeners()
             telemetryReporter.stop()
+            HeConnectionService.stop(appContext)
             cancelIncomingNotification()
             store.clearPairing()
             activeRoomCode = null
@@ -409,7 +506,7 @@ object HeSessionCoordinator {
                 _uiState.update { it.copy(torchEnabled = torch, cameraFacing = facing) }
             },
             onFailed = { message ->
-                _uiState.update { it.copy(statusNotice = message) }
+                Log.w(TAG, "Call session ended with error: $message")
                 stopCallInternal(notifyRemote = true)
             }
         )
@@ -476,13 +573,20 @@ object HeSessionCoordinator {
             return
         }
 
-        // H solicitou a tela (sem notificação adicional própria; o consentimento usa o fluxo explícito)
+        // H solicitou a tela: dispara diretamente o diálogo nativo oficial do Android (MediaProjection)
+        // sem criar pop-up/notificação própria duplicada do E.
         if (signal.type == HeProtocol.TYPE_SCREEN_SHARE &&
             signal.status == HeProtocol.SIGNAL_STATUS_RINGING &&
             signal.toUid == myUid
         ) {
+            val isSamePending = pendingScreenRequestSignal == signal && _uiState.value.incomingScreenRequest != null
             pendingScreenRequestSignal = signal
-            _uiState.update { it.copy(incomingScreenRequest = signal) }
+            _uiState.update {
+                it.copy(
+                    incomingScreenRequest = signal,
+                    screenLaunchRequestSeq = if (isSamePending) it.screenLaunchRequestSeq else it.screenLaunchRequestSeq + 1L
+                )
+            }
             return
         }
 
@@ -495,7 +599,7 @@ object HeSessionCoordinator {
         ) {
             activeScreenSignal = signal
             webRtcManager.applyScreenAnswer(answerSdp) { err ->
-                _uiState.update { it.copy(statusNotice = err) }
+                Log.w(TAG, "applyScreenAnswer failed: $err")
                 stopScreenInternal(notifyRemote = true)
             }
         }
@@ -584,7 +688,7 @@ object HeSessionCoordinator {
                     stopScreenInternal(notifyRemote = true)
                 },
                 onFailed = { message ->
-                    _uiState.update { it.copy(statusNotice = message) }
+                    Log.w(TAG, "Screen share ended with error: $message")
                     stopScreenInternal(notifyRemote = true)
                 }
             )

@@ -4,6 +4,7 @@ import android.app.Notification
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
+import br.familia.e.HeSessionCoordinator
 import br.familia.e.data.DeviceStateStore
 import br.familia.e.data.RoomRepository
 import com.google.firebase.FirebaseApp
@@ -13,6 +14,11 @@ import java.util.concurrent.ConcurrentHashMap
 class NotificationBridgeService : NotificationListenerService() {
     private val roomRepository = RoomRepository()
     private val recentKeys = ConcurrentHashMap<String, Long>()
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        HeSessionCoordinator.restoreSessionIfPaired(applicationContext, startService = true)
+    }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return

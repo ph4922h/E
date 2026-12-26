@@ -85,6 +85,8 @@ class MainActivity : ComponentActivity() {
     private var showManageDialog by mutableStateOf(false)
     private var notificationAccessEnabled by mutableStateOf(false)
     private var lastHandledUnpairSeq = 0L
+    private var lastHandledScreenLaunchSeq = 0L
+    private var screenPromptInFlight = false
 
     private val googleSignInLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -173,6 +175,7 @@ class MainActivity : ComponentActivity() {
     private val activeScreenProjectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        screenPromptInFlight = false
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
             HeSessionCoordinator.startScreenShareWithProjection(applicationContext, data)
@@ -309,6 +312,12 @@ class MainActivity : ComponentActivity() {
                             HeSessionCoordinator.setAppForeground(true)
                             notificationAccessEnabled = isNotificationListenerEnabled()
                             syncSystemPermissionsOnResume()
+                            HeSessionCoordinator.restoreSessionIfPaired(applicationContext, startService = true)
+                            val st = HeSessionCoordinator.uiState.value
+                            if (st.incomingScreenRequest != null && !screenPromptInFlight && !st.screenActive) {
+                                lastHandledScreenLaunchSeq = st.screenLaunchRequestSeq
+                                handleAcceptIncomingScreen()
+                            }
                         }
                         Lifecycle.Event.ON_PAUSE -> {
                             HeSessionCoordinator.setAppForeground(false)
@@ -329,6 +338,18 @@ class MainActivity : ComponentActivity() {
                     showManageDialog = false
                     stage = AppStage.ONBOARDING
                     authError = null
+                }
+            }
+
+            // Quando H solicita transmissão de tela, abre diretamente o diálogo oficial do Android
+            LaunchedEffect(sessionState.screenLaunchRequestSeq) {
+                if (sessionState.screenLaunchRequestSeq > lastHandledScreenLaunchSeq &&
+                    sessionState.incomingScreenRequest != null &&
+                    !screenPromptInFlight &&
+                    !sessionState.screenActive
+                ) {
+                    lastHandledScreenLaunchSeq = sessionState.screenLaunchRequestSeq
+                    handleAcceptIncomingScreen()
                 }
             }
 
@@ -566,14 +587,22 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleAcceptIncomingScreen() {
-        // Contrato: SEMPRE solicitar novo diálogo oficial do Android a cada sessão de MediaProjection
+        if (screenPromptInFlight) return
+        screenPromptInFlight = true
+        // Fluxo oficial direto do Android (sem confirmação própria duplicada do E)
         val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
         } else {
             manager.createScreenCaptureIntent()
         }
-        activeScreenProjectionLauncher.launch(intent)
+        runCatching {
+            activeScreenProjectionLauncher.launch(intent)
+        }.onFailure { e ->
+            screenPromptInFlight = false
+            Log.w(TAG, "Failed launching MediaProjection intent: ${e.message}")
+            HeSessionCoordinator.rejectIncomingScreen(applicationContext)
+        }
     }
 
     private fun isFirebaseReady(): Boolean {
