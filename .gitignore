@@ -10,3 +10,5 @@ coverage/
 *.jks
 *.p12
 android_keystore_base64.txt
+!google-services.json
+!android/app/google-services.json
