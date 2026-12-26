@@ -83,13 +83,13 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
-      - name: Build Debug APK
+      - name: Build Release APK
         working-directory: android
         env:
           ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleRelease --no-daemon
 
       - name: Verify generated Firebase resources
         run: |
@@ -125,5 +125,5 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: H-e-E-br.familia.e-debug
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: H-e-E-br.familia.e-release
+          path: android/app/build/outputs/apk/release/app-debug.apk
