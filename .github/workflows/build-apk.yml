@@ -41,6 +41,27 @@ jobs:
             -storepass "${ANDROID_STORE_PASSWORD:-android}" \
             | grep -E "SHA1:|SHA256:"
 
+      - name: Verify google-services.json
+        run: |
+          if [ ! -f android/app/google-services.json ]; then
+            echo "::error::Missing android/app/google-services.json in repository."
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json, sys
+          with open("android/app/google-services.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          clients = data.get("client", [])
+          packages = [
+              c.get("client_info", {}).get("android_client_info", {}).get("package_name")
+              for c in clients
+          ]
+          if "br.familia.e" not in packages:
+              print(f"::error::package_name 'br.familia.e' not found in android/app/google-services.json (found: {packages})", file=sys.stderr)
+              sys.exit(1)
+          print("Verified google-services.json contains package_name br.familia.e")
+          PY
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -53,6 +74,24 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: gradle assembleDebug --no-daemon
+
+      - name: Verify generated Firebase resources
+        run: |
+          GENERATED_VALUES="android/app/build/generated/res/google-services/debug/values/values.xml"
+          if [ ! -f "$GENERATED_VALUES" ]; then
+            echo "::error::Generated Google Services values.xml not found at $GENERATED_VALUES"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          tree = ET.parse("android/app/build/generated/res/google-services/debug/values/values.xml")
+          strings = {el.attrib.get("name"): (el.text or "").strip() for el in tree.getroot().findall("string")}
+          for key in ("google_app_id", "default_web_client_id"):
+              if not strings.get(key):
+                  print(f"::error::Missing or empty generated Firebase resource: {key}", file=sys.stderr)
+                  sys.exit(1)
+          print("Verified generated Firebase resources: google_app_id and default_web_client_id")
+          PY
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
