@@ -36,7 +36,7 @@
 }
 
 .animate-love-scroll {
-  animation: love-scroll-up 18s linear infinite;
+  animation: love-scroll-up 30s linear infinite;
   will-change: transform;
 }
 

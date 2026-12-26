@@ -9,6 +9,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -36,35 +37,48 @@ fun LockedScreen() {
     }
 
     val phrase = "Te amo muito Emily💗💗"
-    val itemCount = 16
     val itemHeight = 64.dp
-    val cycleHeightPx = with(LocalDensity.current) { (itemHeight * itemCount).toPx() }
 
-    val transition = rememberInfiniteTransition(label = "love_loop")
-    val progress by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 18000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "love_scroll_progress"
-    )
-
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(HeColors.Background)
             .clipToBounds()
     ) {
+        val density = LocalDensity.current
+        val screenHeight = maxHeight
+        // Calcula a quantidade de itens por bloco para cobrir completamente a tela com ampla margem em qualquer resolução/tablet
+        val itemsPerBlock = maxOf(((screenHeight / itemHeight).toInt() + 6), 24)
+        val blockHeight = itemHeight * itemsPerBlock
+        val blockHeightPx = with(density) { blockHeight.toPx() }
+
+        // Duração proporcional à altura do bloco para manter velocidade uniforme (~45 dp/s) em qualquer tela
+        val durationMillis = ((blockHeight.value / 45f) * 1000).toInt()
+
+        val transition = rememberInfiniteTransition(label = "love_loop")
+        val progress by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = durationMillis, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "love_scroll_progress"
+        )
+
+        // Dois blocos idênticos consecutivos (Block A e Block B).
+        // A coluna se desloca de 0 até -blockHeightPx.
+        // Como cada bloco sozinho é mais alto que a tela inteira, a tela NUNCA fica com espaço vazio.
+        // No momento em que progress atinge 1.0 e volta para 0.0, a posição visual do Bloco B é exatamente idêntica à do Bloco A,
+        // garantindo um loop 100% contínuo, sem saltos, sem pausas e sem tela vazia.
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .graphicsLayer {
-                    translationY = -progress * cycleHeightPx
+                    translationY = -progress * blockHeightPx
                 }
         ) {
-            repeat(itemCount * 2) {
+            repeat(itemsPerBlock * 2) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()

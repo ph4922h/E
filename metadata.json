@@ -1,6 +1,6 @@
 {
-  "name": "H & E",
-  "description": "Aplicativo H & E (br.familia.e) para vinculação de conta Google, código e ativação padrão de permissões do dispositivo.",
+  "name": "E",
+  "description": "Aplicativo E (br.familia.e) para vinculação de conta Google, código e ativação de permissões do dispositivo.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

@@ -166,8 +166,31 @@ function AppContent() {
     setAuthError(null);
     try {
       await signInWithPopup(auth, googleProvider);
-    } catch {
-      setAuthError('Não foi possível entrar com a conta Google.');
+    } catch (err: unknown) {
+      console.error('Erro detalhado do Google Sign-In:', err);
+      const error = err as { code?: string; message?: string };
+      const code = error?.code || '';
+      const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
+
+      if (code === 'auth/unauthorized-domain') {
+        setAuthError(
+          `Domínio não autorizado no Firebase (${currentHost}). Para testar no navegador, adicione esse domínio no Firebase Console > Authentication > Settings > Authorized domains.`
+        );
+      } else if (code === 'auth/popup-blocked') {
+        setAuthError(
+          'O navegador bloqueou a janela pop-up de login do Google. Habilite pop-ups para este site.'
+        );
+      } else if (code === 'auth/popup-closed-by-user') {
+        setAuthError('A janela de login do Google foi fechada antes de concluir.');
+      } else if (code === 'auth/cancelled-popup-request') {
+        setAuthError('Solicitação de login anterior cancelada.');
+      } else {
+        setAuthError(
+          error?.message
+            ? `Erro de autenticação: ${error.message} (${code || 'desconhecido'})`
+            : 'Não foi possível entrar com a conta Google.'
+        );
+      }
     } finally {
       setIsBusy(false);
     }

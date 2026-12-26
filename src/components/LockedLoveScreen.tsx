@@ -1,7 +1,7 @@
 import React from 'react';
 
 const PHRASE = 'Te amo muito Emily💗💗';
-const LOOP_ITEMS = Array.from({ length: 12 }, (_, idx) => idx);
+const LOOP_ITEMS = Array.from({ length: 32 }, (_, idx) => idx);
 
 export const LockedLoveScreen: React.FC = () => {
   return (

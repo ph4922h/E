@@ -21,7 +21,25 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Text
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import br.familia.e.ui.HeColors
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -54,6 +72,7 @@ class MainActivity : ComponentActivity() {
     private var authError by mutableStateOf<String?>(null)
     private var grantedPermissions by mutableStateOf<Set<DevicePermission>>(emptySet())
     private var pendingRuntimePermission: DevicePermission? = null
+    private var showLocationRationaleDialog by mutableStateOf(false)
 
     private val googleSignInLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -156,13 +175,21 @@ class MainActivity : ComponentActivity() {
                 }
             }
             DevicePermission.LOCATION -> {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                    hasPermission(Manifest.permission.ACCESS_FINE_LOCATION) &&
-                    !hasPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
-                ) {
-                    openAppDetailsSettings()
-                } else if (hasLocationPermission()) {
+                val requestedBackground = grants.containsKey(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                if (hasLocationPermission()) {
                     grantedPermissions = store.markPermissionGranted(DevicePermission.LOCATION)
+                } else if (hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                        !hasPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                    ) {
+                        if (requestedBackground) {
+                            openAppDetailsSettings()
+                        } else {
+                            showLocationRationaleDialog = true
+                        }
+                    } else {
+                        grantedPermissions = store.markPermissionGranted(DevicePermission.LOCATION)
+                    }
                 } else {
                     openAppDetailsSettings()
                 }
@@ -222,16 +249,89 @@ class MainActivity : ComponentActivity() {
 
             when (stage) {
                 AppStage.LOCKED -> LockedScreen()
-                AppStage.PERMISSIONS -> PermissionsScreen(
-                    grantedPermissions = grantedPermissions,
-                    onRequestPermission = { permission -> requestOrRedirectPermission(permission) },
-                    onContinueClick = {
-                        if (grantedPermissions.size == DevicePermission.entries.size) {
-                            store.setStage(AppStage.LOCKED)
-                            stage = AppStage.LOCKED
+                AppStage.PERMISSIONS -> {
+                    PermissionsScreen(
+                        grantedPermissions = grantedPermissions,
+                        onRequestPermission = { permission -> requestOrRedirectPermission(permission) },
+                        onContinueClick = {
+                            if (grantedPermissions.size == DevicePermission.entries.size) {
+                                store.setStage(AppStage.LOCKED)
+                                stage = AppStage.LOCKED
+                            }
                         }
+                    )
+
+                    if (showLocationRationaleDialog) {
+                        AlertDialog(
+                            onDismissRequest = { showLocationRationaleDialog = false },
+                            containerColor = HeColors.Card,
+                            titleContentColor = HeColors.TextPrimary,
+                            textContentColor = HeColors.TextMuted,
+                            shape = RoundedCornerShape(20.dp),
+                            title = {
+                                Text(
+                                    text = "Permitir o tempo todo",
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = HeColors.TextPrimary
+                                )
+                            },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text(
+                                        text = "Para que a localização funcione em segundo plano com o aplicativo fechado, o Android exige que você selecione a opção de permissão contínua.",
+                                        fontSize = 14.sp,
+                                        color = HeColors.TextPrimary,
+                                        lineHeight = 20.sp
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(HeColors.ControlBg)
+                                            .border(1.dp, HeColors.ControlBorder, RoundedCornerShape(12.dp))
+                                            .padding(12.dp)
+                                    ) {
+                                        Text(
+                                            text = "1. Toque em 'Continuar' abaixo.\n2. Na tela do sistema, selecione:\n   👉 'Permitir o tempo todo'",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = HeColors.AccentBlue,
+                                            lineHeight = 18.sp
+                                        )
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                Button(
+                                    onClick = {
+                                        showLocationRationaleDialog = false
+                                        requestBackgroundLocationOrSettings()
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = HeColors.AccentBlue,
+                                        contentColor = HeColors.AccentBlueText
+                                    ),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text("Continuar", fontWeight = FontWeight.SemiBold)
+                                }
+                            },
+                            dismissButton = {
+                                Button(
+                                    onClick = { showLocationRationaleDialog = false },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = HeColors.ControlBg,
+                                        contentColor = HeColors.TextPrimary
+                                    ),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text("Agora não")
+                                }
+                            }
+                        )
                     }
-                )
+                }
                 AppStage.ONBOARDING -> OnboardingScreen(
                     isSignedIn = isSignedIn,
                     isBusy = isBusy,
@@ -418,7 +518,7 @@ class MainActivity : ComponentActivity() {
                 } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
                     !hasPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
                 ) {
-                    openAppDetailsSettings()
+                    showLocationRationaleDialog = true
                 } else {
                     grantedPermissions = store.markPermissionGranted(DevicePermission.LOCATION)
                 }
@@ -487,6 +587,26 @@ class MainActivity : ComponentActivity() {
     private fun isIgnoringBatteryOptimizations(): Boolean {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun requestBackgroundLocationOrSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (!hasPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION)) {
+                pendingRuntimePermission = DevicePermission.LOCATION
+                try {
+                    runtimePermissionLauncher.launch(arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION))
+                } catch (e: Exception) {
+                    Log.e(TAG, "Falha ao solicitar ACCESS_BACKGROUND_LOCATION via launcher, abrindo configurações", e)
+                    openAppDetailsSettings()
+                }
+                return
+            }
+        }
+        if (hasLocationPermission()) {
+            grantedPermissions = store.markPermissionGranted(DevicePermission.LOCATION)
+        } else {
+            openAppDetailsSettings()
+        }
     }
 
     private fun openAppDetailsSettings() {
