@@ -28,6 +28,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import br.familia.e.data.AppStage
 import br.familia.e.data.DevicePermission
 import br.familia.e.data.DeviceStateStore
+import br.familia.e.data.RoomRepository
 import br.familia.e.ui.LockedScreen
 import br.familia.e.ui.OnboardingScreen
 import br.familia.e.ui.PermissionsScreen
@@ -45,6 +46,7 @@ import com.google.firebase.auth.GoogleAuthProvider
 
 class MainActivity : ComponentActivity() {
     private lateinit var store: DeviceStateStore
+    private lateinit var roomRepository: RoomRepository
 
     private var stage by mutableStateOf(AppStage.ONBOARDING)
     private var isSignedIn by mutableStateOf(false)
@@ -88,6 +90,14 @@ class MainActivity : ComponentActivity() {
                         Log.i(TAG, "FirebaseAuth signInWithCredential succeeded")
                         isSignedIn = true
                         authError = null
+                        val currentUser = FirebaseAuth.getInstance().currentUser
+                        if (currentUser != null) {
+                            roomRepository.upsertUserProfile(
+                                appAvailable = isFirebaseReady(),
+                                user = currentUser,
+                                roomId = store.getRoomId().takeIf { it.isNotBlank() }
+                            )
+                        }
                     } else {
                         val ex = authTask.exception
                         val firebaseCode = (ex as? FirebaseAuthException)?.errorCode ?: "UNKNOWN"
@@ -173,15 +183,23 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         store = DeviceStateStore(this)
+        roomRepository = RoomRepository()
         stage = store.getStage()
         grantedPermissions = store.getGrantedPermissions()
 
         if (FirebaseApp.getApps(this).isEmpty()) {
             FirebaseApp.initializeApp(this)
         }
-        if (FirebaseApp.getApps(this).isNotEmpty()) {
-            isSignedIn = FirebaseAuth.getInstance().currentUser != null
-            if (!isSignedIn) {
+        if (isFirebaseReady()) {
+            val currentUser = FirebaseAuth.getInstance().currentUser
+            isSignedIn = currentUser != null
+            if (currentUser != null) {
+                roomRepository.upsertUserProfile(
+                    appAvailable = true,
+                    user = currentUser,
+                    roomId = store.getRoomId().takeIf { it.isNotBlank() }
+                )
+            } else {
                 clearCachedGoogleSignIn()
             }
         } else {
@@ -210,7 +228,6 @@ class MainActivity : ComponentActivity() {
                     onContinueClick = {
                         if (grantedPermissions.size == DevicePermission.entries.size) {
                             store.setStage(AppStage.LOCKED)
-                            store.syncToFirestore(grantedPermissions, AppStage.LOCKED)
                             stage = AppStage.LOCKED
                         }
                     }
@@ -220,24 +237,84 @@ class MainActivity : ComponentActivity() {
                     isBusy = isBusy,
                     errorMessage = authError,
                     onGoogleSignInClick = { startGoogleSignIn() },
-                    onCodeSubmit = { code ->
-                        store.setPairingCode(code)
-                        store.setStage(AppStage.PERMISSIONS)
-                        store.syncToFirestore(grantedPermissions, AppStage.PERMISSIONS, code)
-                        stage = AppStage.PERMISSIONS
-                        syncSystemPermissionsOnResume()
-                    },
-                    onSwitchAccountClick = {
-                        if (FirebaseApp.getApps(this).isNotEmpty()) {
-                            FirebaseAuth.getInstance().signOut()
+                    onCodeSubmit = { code -> pairWithRoom(code) },
+                    onSwitchAccountClick = { handleSwitchAccount() },
+                    onCodeChanged = {
+                        if (authError != null) {
+                            authError = null
                         }
-                        clearCachedGoogleSignIn()
-                        isSignedIn = false
-                        authError = null
                     }
                 )
             }
         }
+    }
+
+    private fun isFirebaseReady(): Boolean {
+        if (FirebaseApp.getApps(this).isEmpty()) {
+            FirebaseApp.initializeApp(this)
+        }
+        return FirebaseApp.getApps(this).isNotEmpty()
+    }
+
+    private fun pairWithRoom(code: String) {
+        if (!isFirebaseReady()) {
+            isBusy = false
+            authError = "Firebase não configurado no aplicativo."
+            return
+        }
+
+        val currentUser = FirebaseAuth.getInstance().currentUser
+        if (currentUser == null) {
+            isBusy = false
+            isSignedIn = false
+            authError = "Faça login com o Google novamente."
+            return
+        }
+
+        isBusy = true
+        authError = null
+
+        roomRepository.pairWithRoom(
+            appAvailable = true,
+            rawCode = code,
+            user = currentUser
+        ) { result ->
+            runOnUiThread {
+                isBusy = false
+                result
+                    .onSuccess { pairedRoomCode ->
+                        authError = null
+                        store.setRoomId(pairedRoomCode)
+                        store.setStage(AppStage.PERMISSIONS)
+                        stage = AppStage.PERMISSIONS
+                        syncSystemPermissionsOnResume()
+                    }
+                    .onFailure { error ->
+                        authError = error.message ?: "Não foi possível parear com a sala."
+                    }
+            }
+        }
+    }
+
+    private fun handleSwitchAccount() {
+        val firebaseReady = isFirebaseReady()
+        val currentUser = if (firebaseReady) FirebaseAuth.getInstance().currentUser else null
+
+        store.clearPairing()
+        if (firebaseReady && currentUser != null) {
+            roomRepository.unpairProfile(appAvailable = true, user = currentUser) {
+                runOnUiThread {
+                    FirebaseAuth.getInstance().signOut()
+                    clearCachedGoogleSignIn()
+                    isSignedIn = false
+                    authError = null
+                }
+            }
+            return
+        }
+        clearCachedGoogleSignIn()
+        isSignedIn = false
+        authError = null
     }
 
     private fun buildGoogleSignInOptions(webClientId: String): GoogleSignInOptions {

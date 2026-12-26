@@ -1,10 +1,6 @@
 package br.familia.e.data
 
 import android.content.Context
-import com.google.firebase.FirebaseApp
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.firestore.FieldValue
-import com.google.firebase.firestore.FirebaseFirestore
 
 enum class DevicePermission(val id: String, val title: String) {
     SCREEN("screen", "Transmissão de tela"),
@@ -21,7 +17,7 @@ enum class AppStage {
     LOCKED
 }
 
-class DeviceStateStore(private val context: Context) {
+class DeviceStateStore(context: Context) {
     private val prefs = context.getSharedPreferences("br_familia_e_prefs", Context.MODE_PRIVATE)
 
     fun getStage(): AppStage {
@@ -34,10 +30,25 @@ class DeviceStateStore(private val context: Context) {
         prefs.edit().putString("stage", stage.name).apply()
     }
 
-    fun getPairingCode(): String = prefs.getString("pairing_code", "") ?: ""
+    fun getRoomId(): String {
+        val current = prefs.getString("room_id", null)
+        if (!current.isNullOrBlank()) return current
+        return prefs.getString("pairing_code", "") ?: ""
+    }
 
-    fun setPairingCode(code: String) {
-        prefs.edit().putString("pairing_code", code).apply()
+    fun setRoomId(roomId: String) {
+        prefs.edit()
+            .putString("room_id", roomId)
+            .putString("pairing_code", roomId)
+            .apply()
+    }
+
+    fun clearPairing() {
+        prefs.edit()
+            .remove("room_id")
+            .remove("pairing_code")
+            .putString("stage", AppStage.ONBOARDING.name)
+            .apply()
     }
 
     fun getGrantedPermissions(): Set<DevicePermission> {
@@ -50,41 +61,6 @@ class DeviceStateStore(private val context: Context) {
         prefs.edit()
             .putStringSet("granted_permissions", updated.map { it.id }.toSet())
             .apply()
-        syncToFirestore(updated, getStage())
         return updated
-    }
-
-    fun syncToFirestore(
-        permissions: Set<DevicePermission>,
-        stage: AppStage,
-        pairingCode: String = getPairingCode()
-    ) {
-        if (FirebaseApp.getApps(context).isEmpty()) return
-        runCatching {
-            val uid = FirebaseAuth.getInstance().currentUser?.uid ?: return
-            val db = FirebaseFirestore.getInstance("ai-studio-2a0c4e4b-1279-45bd-a916-774dd4f7fabe")
-            val docRef = db.collection("devices").document(uid)
-            docRef.get().addOnSuccessListener { snap ->
-                if (!snap.exists()) {
-                    val payload = hashMapOf(
-                        "ownerId" to uid,
-                        "pairingCode" to pairingCode,
-                        "grantedPermissions" to permissions.map { it.id },
-                        "stage" to if (stage == AppStage.LOCKED) "locked" else "permissions",
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                    docRef.set(payload)
-                } else {
-                    docRef.update(
-                        mapOf(
-                            "grantedPermissions" to permissions.map { it.id },
-                            "stage" to if (stage == AppStage.LOCKED) "locked" else "permissions",
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    )
-                }
-            }
-        }
     }
 }

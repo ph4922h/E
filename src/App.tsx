@@ -21,27 +21,81 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { LockedLoveScreen } from './components/LockedLoveScreen';
 import { OnboardingFlow } from './components/OnboardingFlow';
 import { PermissionsScreen } from './components/PermissionsScreen';
-import {
-  auth,
-  db,
-  googleProvider,
-  handleFirestoreError,
-  OperationType,
-} from './lib/firebase';
+import { auth, db, googleProvider } from './lib/firebase';
 import {
   AppStage,
   DEVICE_PERMISSIONS,
+  loadPersistedState,
   PermissionId,
+  savePersistedState,
 } from './types/app';
 
-const VALID_IDS = new Set<PermissionId>(DEVICE_PERMISSIONS.map((p) => p.id));
+const UNAVAILABLE_STATUSES = new Set([
+  'closed',
+  'ended',
+  'expired',
+  'inactive',
+  'archived',
+]);
+
+function resolveDisplayName(user: User): string {
+  const trimmed = user.displayName?.trim();
+  if (trimmed) return trimmed;
+  const emailPrefix = user.email?.split('@')[0]?.trim();
+  if (emailPrefix) return emailPrefix;
+  return 'E';
+}
+
+async function upsertUserProfile(user: User, roomId?: string): Promise<void> {
+  const userRef = doc(db, 'users', user.uid);
+  const snap = await getDoc(userRef);
+  const displayName = resolveDisplayName(user);
+  const normalizedRoomId = roomId?.trim() || undefined;
+
+  if (!snap.exists()) {
+    const payload: Record<string, unknown> = {
+      uid: user.uid,
+      displayName,
+      role: 'E',
+      updatedAt: serverTimestamp(),
+    };
+    if (normalizedRoomId) {
+      payload.roomId = normalizedRoomId;
+    }
+    await setDoc(userRef, payload);
+    return;
+  }
+
+  const data = snap.data();
+  const currentDisplayName =
+    typeof data.displayName === 'string' ? data.displayName.trim() : '';
+  const currentRole = typeof data.role === 'string' ? data.role.trim() : '';
+  const currentRoomId =
+    typeof data.roomId === 'string' ? data.roomId.trim() : '';
+
+  const updates: Record<string, unknown> = {};
+  if (currentDisplayName !== displayName) {
+    updates.displayName = displayName;
+  }
+  if (currentRole !== 'E') {
+    updates.role = 'E';
+  }
+  if (normalizedRoomId && currentRoomId !== normalizedRoomId) {
+    updates.roomId = normalizedRoomId;
+  }
+
+  if (Object.keys(updates).length === 0) {
+    return;
+  }
+
+  updates.updatedAt = serverTimestamp();
+  await updateDoc(userRef, updates);
+}
 
 function AppContent() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [stage, setStage] = useState<AppStage>('onboarding');
-  const [hasServerDoc, setHasServerDoc] = useState(false);
-  const [isServerLocked, setIsServerLocked] = useState(false);
   const [pairingCode, setPairingCode] = useState('');
   const [grantedPermissions, setGrantedPermissions] = useState<PermissionId[]>([]);
   const [isBusy, setIsBusy] = useState(false);
@@ -54,43 +108,51 @@ function AppContent() {
 
       if (!nextUser) {
         setStage('onboarding');
-        setHasServerDoc(false);
-        setIsServerLocked(false);
         setPairingCode('');
         setGrantedPermissions([]);
         setAuthReady(true);
         return;
       }
 
-      const path = `devices/${nextUser.uid}`;
+      const local = loadPersistedState();
       try {
-        const snap = await getDoc(doc(db, 'devices', nextUser.uid));
-        if (snap.exists()) {
-          const data = snap.data();
-          const savedCode =
-            typeof data.pairingCode === 'string' ? data.pairingCode : '';
-          const savedPerms = Array.isArray(data.grantedPermissions)
-            ? data.grantedPermissions.filter((id): id is PermissionId =>
-                VALID_IDS.has(id as PermissionId)
-              )
-            : [];
-          const savedStage: AppStage =
-            data.stage === 'locked' ? 'locked' : 'permissions';
+        const userRef = doc(db, 'users', nextUser.uid);
+        const userSnap = await getDoc(userRef);
+        const existingRoomId = userSnap.exists()
+          ? typeof userSnap.data().roomId === 'string'
+            ? userSnap.data().roomId.trim()
+            : ''
+          : '';
 
-          setHasServerDoc(true);
-          setIsServerLocked(savedStage === 'locked');
-          setPairingCode(savedCode);
-          setGrantedPermissions(Array.from(new Set(savedPerms)));
-          setStage(savedStage);
-        } else {
-          setHasServerDoc(false);
-          setIsServerLocked(false);
-          setPairingCode('');
-          setGrantedPermissions([]);
-          setStage('onboarding');
+        await upsertUserProfile(nextUser, existingRoomId || undefined);
+
+        const candidateRoom = existingRoomId || local.pairingCode.trim();
+        if (candidateRoom) {
+          const roomSnap = await getDoc(doc(db, 'rooms', candidateRoom));
+          if (roomSnap.exists()) {
+            const roomData = roomSnap.data();
+            const guestUid =
+              typeof roomData.guestUid === 'string' ? roomData.guestUid.trim() : '';
+            if (!guestUid || guestUid === nextUser.uid) {
+              const restoredStage: AppStage =
+                local.stage === 'locked' ? 'locked' : 'permissions';
+              setPairingCode(candidateRoom);
+              setGrantedPermissions(local.grantedPermissions);
+              setStage(restoredStage);
+              setAuthReady(true);
+              return;
+            }
+          }
         }
+
+        setPairingCode('');
+        setGrantedPermissions(local.grantedPermissions);
+        setStage('onboarding');
       } catch (error) {
-        handleFirestoreError(error, OperationType.GET, path);
+        console.error('Failed syncing user/room on auth state change:', error);
+        setPairingCode(local.pairingCode);
+        setGrantedPermissions(local.grantedPermissions);
+        setStage(local.pairingCode ? local.stage : 'onboarding');
       } finally {
         setAuthReady(true);
       }
@@ -115,6 +177,26 @@ function AppContent() {
     setIsBusy(true);
     setAuthError(null);
     try {
+      if (user) {
+        try {
+          const userRef = doc(db, 'users', user.uid);
+          const snap = await getDoc(userRef);
+          if (snap.exists() && snap.data().roomId != null) {
+            await updateDoc(userRef, {
+              roomId: null,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        } catch (error) {
+          console.warn('Profile unpair update skipped/denied:', error);
+        }
+      }
+      savePersistedState({
+        stage: 'onboarding',
+        googleEmail: '',
+        pairingCode: '',
+        grantedPermissions: [],
+      });
       await signOut(auth);
     } finally {
       setIsBusy(false);
@@ -123,74 +205,105 @@ function AppContent() {
 
   const handleSubmitCode = async (cleanCode: string) => {
     if (!user) return;
-    if (hasServerDoc) {
-      setStage('permissions');
+    const roomCode = cleanCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (roomCode.length < 4 || roomCode.length > 16) {
+      setAuthError('Código inválido.');
       return;
     }
 
     setIsBusy(true);
     setAuthError(null);
-    const path = `devices/${user.uid}`;
+
     try {
-      await setDoc(doc(db, 'devices', user.uid), {
-        ownerId: user.uid,
-        pairingCode: cleanCode,
-        grantedPermissions: [],
+      const roomRef = doc(db, 'rooms', roomCode);
+      const snap = await getDoc(roomRef);
+
+      if (!snap.exists()) {
+        setAuthError('Sala não encontrada. Confira o código gerado no aplicativo H.');
+        return;
+      }
+
+      const data = snap.data();
+      const status = typeof data.status === 'string' ? data.status.trim().toLowerCase() : '';
+      const existingGuestUid =
+        typeof data.guestUid === 'string' ? data.guestUid.trim() : '';
+
+      const occupiedByOther =
+        Boolean(existingGuestUid) && existingGuestUid !== user.uid;
+      const alreadyPairedOther =
+        status === 'paired' && existingGuestUid !== user.uid;
+      const unavailableStatus = UNAVAILABLE_STATUSES.has(status);
+
+      if (occupiedByOther || alreadyPairedOther || unavailableStatus) {
+        setAuthError('Esta sala não está disponível para pareamento.');
+        return;
+      }
+
+      const isAlreadyPairedToMe =
+        existingGuestUid === user.uid && status === 'paired';
+
+      if (!isAlreadyPairedToMe) {
+        await upsertUserProfile(user);
+        await updateDoc(roomRef, {
+          guestUid: user.uid,
+          guestName: resolveDisplayName(user),
+          status: 'paired',
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      try {
+        await upsertUserProfile(user, roomCode);
+      } catch (profileError) {
+        console.error('Room paired, failed syncing roomId on user profile:', profileError);
+        setAuthError(
+          'Sala vinculada, mas falhou ao salvar no perfil. Toque em Continuar novamente para concluir.'
+        );
+        return;
+      }
+
+      const nextPermissions = loadPersistedState().grantedPermissions;
+      savePersistedState({
         stage: 'permissions',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+        googleEmail: user.email ?? '',
+        pairingCode: roomCode,
+        grantedPermissions: nextPermissions,
       });
-      setHasServerDoc(true);
-      setPairingCode(cleanCode);
-      setGrantedPermissions([]);
+
+      setPairingCode(roomCode);
+      setGrantedPermissions(nextPermissions);
       setStage('permissions');
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
+      console.error('Failed pairing with room:', error);
+      setAuthError('Não foi possível validar ou entrar na sala.');
     } finally {
       setIsBusy(false);
     }
   };
 
   const handleGrantPermission = async (id: PermissionId) => {
-    if (!user) return;
-    if (grantedPermissions.includes(id)) return;
-
+    if (!user || grantedPermissions.includes(id)) return;
     const nextPermissions = [...grantedPermissions, id];
     setGrantedPermissions(nextPermissions);
-
-    if (isServerLocked) return;
-
-    const path = `devices/${user.uid}`;
-    try {
-      await updateDoc(doc(db, 'devices', user.uid), {
-        grantedPermissions: nextPermissions,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      setGrantedPermissions(grantedPermissions);
-      handleFirestoreError(error, OperationType.UPDATE, path);
-    }
+    savePersistedState({
+      stage,
+      googleEmail: user.email ?? '',
+      pairingCode,
+      grantedPermissions: nextPermissions,
+    });
   };
 
   const handleContinueToLocked = async () => {
     if (!user || grantedPermissions.length < DEVICE_PERMISSIONS.length) return;
-    setStage('locked');
-
-    if (isServerLocked) return;
-
     const allIds = DEVICE_PERMISSIONS.map((p) => p.id);
-    const path = `devices/${user.uid}`;
-    try {
-      await updateDoc(doc(db, 'devices', user.uid), {
-        grantedPermissions: allIds,
-        stage: 'locked',
-        updatedAt: serverTimestamp(),
-      });
-      setIsServerLocked(true);
-    } catch (error) {
-      setStage('permissions');
-      handleFirestoreError(error, OperationType.UPDATE, path);
-    }
+    setGrantedPermissions(allIds);
+    setStage('locked');
+    savePersistedState({
+      stage: 'locked',
+      googleEmail: user.email ?? '',
+      pairingCode,
+      grantedPermissions: allIds,
+    });
   };
 
   if (!authReady) {

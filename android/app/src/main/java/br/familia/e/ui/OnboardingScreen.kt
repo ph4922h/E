@@ -46,7 +46,8 @@ fun OnboardingScreen(
     errorMessage: String?,
     onGoogleSignInClick: () -> Unit,
     onCodeSubmit: (String) -> Unit,
-    onSwitchAccountClick: () -> Unit
+    onSwitchAccountClick: () -> Unit,
+    onCodeChanged: () -> Unit = {}
 ) {
     var code by remember { mutableStateOf("") }
     var localError by remember { mutableStateOf<String?>(null) }
@@ -157,6 +158,7 @@ fun OnboardingScreen(
                             onValueChange = { raw ->
                                 code = raw.uppercase().filter { it.isLetterOrDigit() }.take(16)
                                 localError = null
+                                onCodeChanged()
                             },
                             singleLine = true,
                             cursorBrush = SolidColor(HeColors.AccentBlue),
@@ -203,7 +205,7 @@ fun OnboardingScreen(
                             .height(52.dp)
                     ) {
                         Text(
-                            text = if (isBusy) "Salvando..." else "Continuar",
+                            text = if (isBusy) "Validando..." else "Continuar",
                             fontSize = 16.sp,
                             fontWeight = FontWeight.SemiBold
                         )
