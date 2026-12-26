@@ -41,6 +41,22 @@ jobs:
             -storepass "${ANDROID_STORE_PASSWORD:-android}" \
             | grep -E "SHA1:|SHA256:"
 
+      - name: Restore google-services.json from secret
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          if [ -f android/app/google-services.json ]; then
+            echo "Using android/app/google-services.json from repository."
+          elif [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s\n' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
+          elif [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\n\r ' | base64 --decode > android/app/google-services.json
+          else
+            echo "::error::Missing android/app/google-services.json. Either upload it to android/app/google-services.json on GitHub or add the GOOGLE_SERVICES_JSON secret in GitHub Actions."
+            exit 1
+          fi
+
       - name: Verify google-services.json
         run: |
           if [ ! -f android/app/google-services.json ]; then
