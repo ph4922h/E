@@ -82,6 +82,7 @@ class HeWebRtcManager(
     private var currentCameraFacing = "back"
     private var torchEnabled = false
     private var lastSentLockState: DeviceLockSnapshot? = null
+    private var lastSentLockAtMs: Long = 0L
     private var previousAudioMode: Int? = null
     private var previousSpeakerphone: Boolean? = null
 
@@ -477,10 +478,15 @@ class HeWebRtcManager(
         }
         callDataChannel = dc
         lastSentLockState = null
+        lastSentLockAtMs = 0L
         dc.registerObserver(object : DataChannel.Observer {
             override fun onBufferedAmountChange(previousAmount: Long) = Unit
             override fun onStateChange() {
                 Log.i(TAG, "controls DataChannel state=${dc.state()}")
+                if (dc.state() == DataChannel.State.CLOSING || dc.state() == DataChannel.State.CLOSED) {
+                    lastSentLockState = null
+                    lastSentLockAtMs = 0L
+                }
                 if (dc.state() == DataChannel.State.OPEN) {
                     // Envia o estado inicial de bloqueio tanto em áudio quanto em vídeo
                     executor.execute {
@@ -692,13 +698,21 @@ class HeWebRtcManager(
         if (!snapshot.isKnown) return
         val dc = callDataChannel ?: return
         if (dc.state() != DataChannel.State.OPEN) return
-        if (!force && lastSentLockState != null && lastSentLockState!!.matchesState(snapshot)) {
+        val nowMs = System.currentTimeMillis()
+        if (!force && !snapshot.shouldSendControlUpdate(
+                previous = lastSentLockState,
+                previousSentAtMs = lastSentLockAtMs,
+                minKeepaliveIntervalMs = HeProtocol.CONTROL_LOCK_KEEPALIVE_INTERVAL_MS,
+                nowMs = nowMs
+            )
+        ) {
             return
         }
         val raw = snapshot.toControlPayloadJson() ?: return
         val bytes = raw.toByteArray(Charsets.UTF_8)
         if (dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))) {
             lastSentLockState = snapshot
+            lastSentLockAtMs = nowMs
         }
     }
 
@@ -740,6 +754,7 @@ class HeWebRtcManager(
         }
         callDataChannel = null
         lastSentLockState = null
+        lastSentLockAtMs = 0L
 
         callCameraCapturer?.let { cap ->
             runCatching { cap.stopCapture() }

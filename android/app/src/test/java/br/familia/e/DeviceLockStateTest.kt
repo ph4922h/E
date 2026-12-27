@@ -201,4 +201,75 @@ class DeviceLockStateTest {
         assertFalse(unknownLockPayload.containsKey("screenOn"))
         assertFalse(unknownLockPayload.containsKey("lockStateUpdatedAt"))
     }
+
+    @Test
+    fun `device_lock_state omits non-positive updatedAtMs for H 1_2_1 strict parser`() {
+        val zeroTs = DeviceLockSnapshot(deviceLocked = false, screenOn = true, updatedAtMs = 0L)
+        val rawZero = JSONObject(zeroTs.toControlPayloadJson()!!)
+        assertFalse(rawZero.has("updatedAtMs"))
+
+        val negTs = DeviceLockSnapshot(deviceLocked = true, screenOn = true, updatedAtMs = -500L)
+        val rawNeg = JSONObject(negTs.toControlPayloadJson()!!)
+        assertFalse(rawNeg.has("updatedAtMs"))
+
+        val resolvedInvalidNow = resolveDeviceLockSnapshot(
+            isKeyguardLocked = false,
+            isInteractive = true,
+            nowMs = 0L
+        )
+        assertNull(resolvedInvalidNow.updatedAtMs)
+    }
+
+    @Test
+    fun `shouldSendControlUpdate sends transitions immediately and allows periodic keepalive`() {
+        val base = DeviceLockSnapshot(deviceLocked = false, screenOn = true, updatedAtMs = 1_000L)
+        // Initial send
+        assertTrue(base.shouldSendControlUpdate(previous = null, previousSentAtMs = 0L, nowMs = 1_000L))
+        // Rapid duplicate suppressed (5s later < 30s keepalive)
+        val sameSoon = DeviceLockSnapshot(deviceLocked = false, screenOn = true, updatedAtMs = 6_000L)
+        assertFalse(sameSoon.shouldSendControlUpdate(previous = base, previousSentAtMs = 1_000L, nowMs = 6_000L))
+        // Transition sent immediately even 1s later
+        val lockedNow = DeviceLockSnapshot(deviceLocked = true, screenOn = true, updatedAtMs = 2_000L)
+        assertTrue(lockedNow.shouldSendControlUpdate(previous = base, previousSentAtMs = 1_000L, nowMs = 2_000L))
+        // Heartbeat keepalive after 45s passes 30s interval
+        val sameLater = DeviceLockSnapshot(deviceLocked = false, screenOn = true, updatedAtMs = 46_000L)
+        assertTrue(sameLater.shouldSendControlUpdate(previous = base, previousSentAtMs = 1_000L, nowMs = 46_000L))
+        // Unknown state never sent
+        assertFalse(DeviceLockSnapshot.UNKNOWN.shouldSendControlUpdate(previous = null, previousSentAtMs = 0L, nowMs = 50_000L))
+    }
+
+    @Test
+    fun `buildTelemetryPayload clamps invalid values and never sends numeric timestamp for lockStateUpdatedAt`() {
+        val repo = RoomRepository()
+        val sentinel = "SERVER_TS"
+        val badSnapshot = TelemetrySnapshot(
+            ownerUid = "uid-e",
+            batteryPercent = 150,
+            batteryCharging = false,
+            hasBatteryUpdate = true,
+            wifiName = "A".repeat(100),
+            lat = 123.0,
+            lng = -200.0,
+            accuracyMeters = 99999.0,
+            locationSharing = false,
+            hasLocationUpdate = false,
+            deviceLocked = true,
+            screenOn = false,
+            hasLockStateUpdate = true,
+            lockStateUpdatedAtMs = 1700000000000L
+        )
+        val payload = repo.buildTelemetryPayload(
+            snapshot = badSnapshot,
+            includeLockStateFields = true,
+            serverTimestampValue = sentinel
+        )
+        assertEquals(100, payload["batteryPercent"])
+        assertEquals(64, (payload["wifiName"] as String).length)
+        assertNull(payload["lat"])
+        assertNull(payload["lng"])
+        assertNull(payload["accuracyMeters"])
+        assertEquals(true, payload["deviceLocked"])
+        assertEquals(false, payload["screenOn"])
+        assertEquals(sentinel, payload["lockStateUpdatedAt"])
+    }
 }

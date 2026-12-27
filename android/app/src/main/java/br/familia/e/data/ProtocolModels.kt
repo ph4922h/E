@@ -27,12 +27,13 @@ object HeProtocol {
     const val DATA_CHANNEL_CONTROLS = "controls"
     const val CONTROL_TYPE_DEVICE_LOCK_STATE = "device_lock_state"
     const val LOCK_STATE_FRESH_WINDOW_MS = 2 * 60 * 1000L
+    const val CONTROL_LOCK_KEEPALIVE_INTERVAL_MS = 30_000L
 
     /**
-     * Mantido false até que as firestore.rules publicadas em burnished-thinker-n4flp
-     * (database ai-studio-hhe-2dc1da6b-5ef4-4862-aba7-8382c109d399) sejam atualizadas
-     * para aceitar deviceLocked, screenOn e lockStateUpdatedAt em isValidTelemetry().
-     * Enquanto false, preserva integralmente a telemetria atual (evita PERMISSION_DENIED).
+     * Mantido false até confirmar que as firestore.rules atualizadas (presentes no commit
+     * ba73e04 do repo H) foram efetivamente publicadas em burnished-thinker-n4flp
+     * (database ai-studio-hhe-2dc1da6b-5ef4-4862-aba7-8382c109d399).
+     * Enquanto false, preserva integralmente os 14 campos originais (evita PERMISSION_DENIED).
      */
     const val ENABLE_LOCK_STATE_TELEMETRY = false
 

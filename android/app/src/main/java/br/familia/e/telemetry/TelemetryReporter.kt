@@ -42,6 +42,9 @@ class TelemetryReporter(
     var latestLockState: DeviceLockSnapshot = DeviceLockSnapshot.UNKNOWN
         private set
 
+    /** Callback acionado sempre que uma leitura conhecida de bloqueio é atualizada em sessão ativa. */
+    var onLockStateRefreshed: ((DeviceLockSnapshot) -> Unit)? = null
+
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
             lastLocation = location
@@ -154,6 +157,9 @@ class TelemetryReporter(
         )
 
         roomRepository.writeTelemetry(roomCode, snapshot)
+        if (lockState.isKnown) {
+            onLockStateRefreshed?.invoke(lockState)
+        }
     }
 
     private fun hasAnyLocationPermission(): Boolean {

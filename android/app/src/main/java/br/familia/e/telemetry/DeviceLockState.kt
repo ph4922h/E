@@ -56,8 +56,27 @@ data class DeviceLockSnapshot(
     }
 
     /**
-     * Monta o payload JSON esperado por H no RTCDataChannel "controls":
-     * { "type": "device_lock_state", "locked": bool, "screenOn": bool, "updatedAtMs": long }
+     * Decide se deve enviar atualização via RTCDataChannel "controls":
+     * - Nunca envia estado desconhecido.
+     * - Envia imediatamente na primeira leitura ou quando há transição de estado.
+     * - Evita rajadas duplicadas, mas permite keepalive periódico (ex.: heartbeat de 45s)
+     *   para manter o estado recente dentro da janela de 2 min do H 1.2.1.
+     */
+    fun shouldSendControlUpdate(
+        previous: DeviceLockSnapshot?,
+        previousSentAtMs: Long,
+        minKeepaliveIntervalMs: Long = HeProtocol.CONTROL_LOCK_KEEPALIVE_INTERVAL_MS,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (!isKnown) return false
+        if (previous == null || !matchesState(previous)) return true
+        if (previousSentAtMs <= 0L || nowMs <= 0L) return true
+        return (nowMs - previousSentAtMs) >= minKeepaliveIntervalMs
+    }
+
+    /**
+     * Monta o payload JSON esperado por H 1.2.1 no RTCDataChannel "controls":
+     * { "type": "device_lock_state", "locked": bool, "screenOn": bool, "updatedAtMs": long > 0 }
      * Retorna null caso o estado seja desconhecido.
      */
     fun toControlPayloadJson(): String? {
@@ -67,7 +86,7 @@ data class DeviceLockSnapshot(
             .put("type", HeProtocol.CONTROL_TYPE_DEVICE_LOCK_STATE)
             .put("locked", locked)
             .put("screenOn", interactive)
-        if (updatedAtMs != null && updatedAtMs >= 0L) {
+        if (updatedAtMs != null && updatedAtMs > 0L) {
             json.put("updatedAtMs", updatedAtMs)
         }
         return json.toString()
@@ -113,7 +132,7 @@ fun resolveDeviceLockSnapshot(
     return DeviceLockSnapshot(
         deviceLocked = resolvedLocked,
         screenOn = resolvedScreenOn,
-        updatedAtMs = nowMs
+        updatedAtMs = nowMs.takeIf { it > 0L }
     )
 }
 

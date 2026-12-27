@@ -109,7 +109,13 @@ object HeSessionCoordinator {
         store = DeviceStateStore(appContext)
         roomRepository = RoomRepository()
         webRtcManager = HeWebRtcManager(appContext, roomRepository)
-        telemetryReporter = TelemetryReporter(appContext, roomRepository)
+        telemetryReporter = TelemetryReporter(appContext, roomRepository).also { reporter ->
+            reporter.onLockStateRefreshed = { lockState ->
+                if (activeRoomCode != null && activeUserUid != null && lockState.isKnown) {
+                    webRtcManager.sendDeviceLockState(lockState)
+                }
+            }
+        }
         floatingOverlay = FloatingConsentOverlay(appContext)
         ensureIncomingChannel()
         initialized = true
@@ -125,6 +131,9 @@ object HeSessionCoordinator {
         if (inForeground && initialized) {
             floatingOverlay.dismiss()
             cancelIncomingNotification()
+            if (activeRoomCode != null && activeUserUid != null) {
+                telemetryReporter.onDeviceLockStateChanged()
+            }
         }
     }
 
@@ -149,9 +158,6 @@ object HeSessionCoordinator {
         }
         val snapshot = telemetryReporter.onDeviceLockStateChanged(action)
         Log.d(TAG, "Lock state updated ($reason): status=${snapshot.status}")
-        if (snapshot.isKnown) {
-            webRtcManager.sendDeviceLockState(snapshot)
-        }
     }
 
     fun clearStatusNotice() {
