@@ -30,7 +30,6 @@ import br.familia.e.telemetry.NetworkReconnectTracker
 import br.familia.e.telemetry.NetworkTransition
 import br.familia.e.telemetry.TelemetryReporter
 import br.familia.e.ui.FloatingConsentOverlay
-import br.familia.e.ui.FloatingVideoOverlay
 import br.familia.e.ui.HeartFireworkSimulation
 import br.familia.e.webrtc.HeWebRtcManager
 import br.familia.e.webrtc.WebRtcConfig
@@ -94,7 +93,6 @@ object HeSessionCoordinator {
     private lateinit var webRtcManager: HeWebRtcManager
     private lateinit var telemetryReporter: TelemetryReporter
     private lateinit var floatingOverlay: FloatingConsentOverlay
-    private lateinit var floatingVideoOverlay: FloatingVideoOverlay
 
     private const val REATTACH_DELAY_MS = 5_000L
     private const val NETWORK_REFRESH_THROTTLE_MS = 5_000L
@@ -117,7 +115,6 @@ object HeSessionCoordinator {
     private var activeConfirmingMessageKey: String? = null
     private var ackedMessageKey: String? = null
     private var messageFinishFallbackRunnable: Runnable? = null
-    private var pendingVideoOverlayRunnable: Runnable? = null
 
     @Synchronized
     fun ensureInitialized(context: Context) {
@@ -134,7 +131,6 @@ object HeSessionCoordinator {
             }
         }
         floatingOverlay = FloatingConsentOverlay(appContext)
-        floatingVideoOverlay = FloatingVideoOverlay(appContext)
         ensureIncomingChannel()
         initialized = true
     }
@@ -149,31 +145,25 @@ object HeSessionCoordinator {
     fun isInPipMode(): Boolean = isInPipMode
 
     fun setPipMode(inPipMode: Boolean) {
-        val changed = isInPipMode != inPipMode
         isInPipMode = inPipMode
         if (!initialized) return
         if (inPipMode) {
-            // No modo PiP apenas o vídeo de H é exibido dentro da janela do sistema;
+            // No modo PiP apenas o vídeo remoto de H é exibido dentro da janela do sistema;
             // mensagens pendentes usam o overlay unificado por cima.
-            cancelPendingVideoOverlayShow()
-            floatingVideoOverlay.dismiss()
             val msg = _uiState.value.incomingMessage
             val text = msg?.messageText
             if (msg != null && !text.isNullOrBlank() && activeConfirmingMessageKey == null && canPresentFloatingOverlayNow()) {
                 showMessageInOverlay(msg, text)
             }
-        } else if (changed) {
-            syncRemoteVideoOverlay(fromForegroundTransition = false)
         }
+        // Ao sair do PiP (inclusive ao tocar no X do sistema), NÃO recriamos nenhum visor
+        // flutuante alternativo e NÃO interrompemos a chamada WebRTC.
     }
 
     fun setAppForeground(inForeground: Boolean) {
-        val wasForeground = appInForeground
         appInForeground = inForeground
         if (!initialized) return
         if (inForeground) {
-            cancelPendingVideoOverlayShow()
-            floatingVideoOverlay.dismiss()
             floatingOverlay.dismiss(onlyIfNotAnimating = true)
             if (!floatingOverlay.isAnimating()) {
                 _uiState.update { it.copy(messagePopupInOverlay = false) }
@@ -196,46 +186,6 @@ object HeSessionCoordinator {
                     }
                 }
             }
-            syncRemoteVideoOverlay(fromForegroundTransition = wasForeground)
-        }
-    }
-
-    private fun cancelPendingVideoOverlayShow() {
-        pendingVideoOverlayRunnable?.let { mainHandler.removeCallbacks(it) }
-        pendingVideoOverlayRunnable = null
-    }
-
-    private fun syncRemoteVideoOverlay(fromForegroundTransition: Boolean = false) {
-        if (!initialized) return
-        val track = _uiState.value.remoteVideoTrack
-        if (track == null || appInForeground || isInPipMode) {
-            cancelPendingVideoOverlayShow()
-            floatingVideoOverlay.dismiss()
-            return
-        }
-        if (!canPresentFloatingOverlayNow()) {
-            cancelPendingVideoOverlayShow()
-            floatingVideoOverlay.dismiss()
-            return
-        }
-
-        val showAction = Runnable {
-            pendingVideoOverlayRunnable = null
-            val currentTrack = _uiState.value.remoteVideoTrack
-            if (currentTrack != null && !appInForeground && !isInPipMode && canPresentFloatingOverlayNow()) {
-                floatingVideoOverlay.show(currentTrack, webRtcManager.getEglBaseContext())
-            } else {
-                floatingVideoOverlay.dismiss()
-            }
-        }
-
-        cancelPendingVideoOverlayShow()
-        if (fromForegroundTransition) {
-            // Pequeno atraso evita janela duplicada/piscar durante transição para PiP nativo
-            pendingVideoOverlayRunnable = showAction
-            mainHandler.postDelayed(showAction, 200L)
-        } else {
-            showAction.run()
         }
     }
 
@@ -259,7 +209,6 @@ object HeSessionCoordinator {
             return
         }
         val snapshot = telemetryReporter.onDeviceLockStateChanged(action)
-        syncRemoteVideoOverlay(fromForegroundTransition = false)
         Log.d(TAG, "Lock state updated ($reason): status=${snapshot.status}")
     }
 
@@ -456,8 +405,6 @@ object HeSessionCoordinator {
         TelemetryWakeReceiver.cancelTaskRecoveryAlarm(appContext)
         telemetryReporter.stop()
         HeConnectionService.stop(appContext)
-        cancelPendingVideoOverlayShow()
-        floatingVideoOverlay.dismiss()
         floatingOverlay.dismiss()
         clearMessageConfirmState()
         cancelIncomingNotification()
@@ -479,8 +426,6 @@ object HeSessionCoordinator {
         TelemetryWakeReceiver.cancelTaskRecoveryAlarm(appContext)
         telemetryReporter.stop()
         HeConnectionService.stop(appContext)
-        cancelPendingVideoOverlayShow()
-        floatingVideoOverlay.dismiss()
         floatingOverlay.dismiss()
         clearMessageConfirmState()
         cancelIncomingNotification()
@@ -535,8 +480,6 @@ object HeSessionCoordinator {
             detachListeners()
             telemetryReporter.stop()
             HeConnectionService.stop(appContext)
-            cancelPendingVideoOverlayShow()
-            floatingVideoOverlay.dismiss()
             floatingOverlay.dismiss()
             clearMessageConfirmState()
             cancelIncomingNotification()
@@ -793,8 +736,7 @@ object HeSessionCoordinator {
                 },
                 onRemoteVideoTrack = { track ->
                     _uiState.update { it.copy(remoteVideoTrack = track) }
-                    syncRemoteVideoOverlay(fromForegroundTransition = false)
-                },
+                            },
                 onControlStateChanged = { torch, facing ->
                     _uiState.update { it.copy(torchEnabled = torch, cameraFacing = facing) }
                 },
@@ -830,8 +772,6 @@ object HeSessionCoordinator {
         webRtcManager.stopCall()
         CallForegroundService.stop(appContext)
         HeConnectionService.demoteCallMedia()
-        cancelPendingVideoOverlayShow()
-        floatingVideoOverlay.dismiss()
 
         _uiState.update {
             it.copy(

@@ -5,7 +5,9 @@ import android.graphics.drawable.ColorDrawable
 import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.IconButton
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -41,7 +43,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -416,25 +417,36 @@ fun ManageConnectionDialog(
 
 /**
  * Renderizador único do vídeo remoto recebido de H.
- * - Quando [fullBleed] = false: miniatura discreta no canto superior direito dentro do app E.
- * - Quando [fullBleed] = true: preenche 100% da janela nativa de Picture-in-Picture do Android
- *   (nenhum elemento da interface do app E aparece dentro do PiP).
+ * - Dentro do app E ([isInPipMode] = false): exibe o vídeo normalmente na tela inteira,
+ *   sem mini visor fixo antigo, com acesso discreto às configurações.
+ * - Em modo Picture-in-Picture nativo do Android ([isInPipMode] = true): exibe
+ *   EXCLUSIVAMENTE o vídeo remoto de H ocupando 100% da janela do sistema.
  */
 @Composable
-fun RemoteVideoPip(
+fun RemoteVideoView(
     videoTrack: VideoTrack,
     eglBaseContext: () -> EglBase.Context,
-    fullBleed: Boolean
+    isInPipMode: Boolean,
+    onManageClick: () -> Unit
 ) {
     val context = LocalContext.current
     val renderer = remember {
         SurfaceViewRenderer(context).apply {
             init(eglBaseContext(), null)
-            setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+            setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
             setEnableHardwareScaler(true)
             setMirror(false)
-            setZOrderMediaOverlay(true)
         }
+    }
+
+    SideEffect {
+        renderer.setScalingType(
+            if (isInPipMode) {
+                RendererCommon.ScalingType.SCALE_ASPECT_FILL
+            } else {
+                RendererCommon.ScalingType.SCALE_ASPECT_FIT
+            }
+        )
     }
 
     DisposableEffect(videoTrack, renderer) {
@@ -450,37 +462,36 @@ fun RemoteVideoPip(
         }
     }
 
-    if (fullBleed) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black)
-        ) {
-            AndroidView(
-                factory = { renderer },
-                modifier = Modifier.fillMaxSize()
-            )
-        }
-    } else {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            contentAlignment = Alignment.TopEnd
-        ) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+    ) {
+        AndroidView(
+            factory = { renderer },
+            modifier = Modifier.fillMaxSize()
+        )
+        if (!isInPipMode) {
             Box(
                 modifier = Modifier
-                    .width(116.dp)
-                    .height(164.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color.Black)
-                    .border(1.dp, HeColors.CardBorder, RoundedCornerShape(16.dp))
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(12.dp),
+                contentAlignment = Alignment.TopEnd
             ) {
-                AndroidView(
-                    factory = { renderer },
-                    modifier = Modifier.fillMaxSize()
-                )
+                IconButton(
+                    onClick = onManageClick,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .background(HeColors.Card.copy(alpha = 0.55f), CircleShape)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Settings,
+                        contentDescription = "Configurações do vínculo",
+                        tint = HeColors.TextPrimary.copy(alpha = 0.85f),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
         }
     }

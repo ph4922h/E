@@ -108,6 +108,8 @@ class MessagePopupOverlayView(
             setLineSpacing(dpF(4f), 1f)
             setBackgroundColor(Color.TRANSPARENT)
             setPadding(0, dp(2), 0, dp(4))
+            gravity = Gravity.CENTER_HORIZONTAL
+            textAlignment = View.TEXT_ALIGNMENT_CENTER
         }
         scrollView.addView(
             messageView,
@@ -134,11 +136,14 @@ class MessagePopupOverlayView(
             }
             setOnClickListener { triggerHeartExplosion() }
         }
+        heartContainer.setOnClickListener { triggerHeartExplosion() }
 
-        val heartTouchSize = dp(68)
+        // Coração levemente menor (54x45 dp, preservando a proporção 256:214 da arte original)
+        // com área de toque mínima acessível de 48 dp de altura.
+        heartContainer.minimumHeight = dp(48)
         heartContainer.addView(
             heartButton,
-            LayoutParams(heartTouchSize, dp(56), Gravity.CENTER)
+            LayoutParams(dp(54), dp(45), Gravity.CENTER)
         )
 
         cardView.addView(
@@ -186,6 +191,7 @@ class MessagePopupOverlayView(
         isFocusable = false
         heartButton.isEnabled = false
         heartButton.isClickable = false
+        (heartButton.parent as? View)?.isClickable = false
 
         // Calcula o centro exato do coração principal na tela
         val rootLoc = IntArray(2)
@@ -195,8 +201,8 @@ class MessagePopupOverlayView(
 
         val centerX = (heartLoc[0] - rootLoc[0]) + heartButton.width / 2f
         val centerY = (heartLoc[1] - rootLoc[1]) + heartButton.height / 2f
-        val heartW = heartButton.width.toFloat().coerceAtLeast(dpF(56f))
-        val heartH = heartButton.height.toFloat().coerceAtLeast(dpF(48f))
+        val heartW = heartButton.width.toFloat().coerceAtLeast(dpF(54f))
+        val heartH = heartButton.height.toFloat().coerceAtLeast(dpF(45f))
         val minScreenDim = min(width, height).toFloat()
             .takeIf { it > 0f }
             ?: min(
@@ -275,6 +281,26 @@ class MessagePopupOverlayView(
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val cappedSpec = MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
             super.onMeasure(widthMeasureSpec, cappedSpec)
+            val child = getChildAt(0) as? TextView ?: return
+            val fullHeightSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+            val childWidthSpec = getChildMeasureSpec(
+                widthMeasureSpec,
+                paddingLeft + paddingRight,
+                child.layoutParams?.width ?: LayoutParams.MATCH_PARENT
+            )
+            child.measure(childWidthSpec, fullHeightSpec)
+            val needsScroll = child.measuredHeight > maxHeightPx
+            val desiredGravity = if (needsScroll) Gravity.START else Gravity.CENTER_HORIZONTAL
+            val desiredAlignment = if (needsScroll) {
+                View.TEXT_ALIGNMENT_VIEW_START
+            } else {
+                View.TEXT_ALIGNMENT_CENTER
+            }
+            if (child.gravity != desiredGravity || child.textAlignment != desiredAlignment) {
+                child.gravity = desiredGravity
+                child.textAlignment = desiredAlignment
+                child.measure(childWidthSpec, fullHeightSpec)
+            }
         }
 
         override fun onTouchEvent(ev: MotionEvent?): Boolean {

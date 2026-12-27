@@ -61,7 +61,7 @@ import br.familia.e.ui.LockedScreen
 import br.familia.e.ui.ManageConnectionDialog
 import br.familia.e.ui.OnboardingScreen
 import br.familia.e.ui.PermissionsScreen
-import br.familia.e.ui.RemoteVideoPip
+import br.familia.e.ui.RemoteVideoView
 import br.familia.e.ui.SessionOverlays
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
@@ -643,6 +643,27 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                }
+
+                // Renderizador único do vídeo remoto de H (somente PiP nativo do Android fora do app):
+                // - Em modo PiP nativo: ocupa 100% da janela (sem nenhuma UI do app E).
+                // - Dentro do app E: vídeo exibido normalmente na tela, sem mini visor fixo duplicado.
+                val remoteTrack = sessionState.remoteVideoTrack
+                if (remoteTrack != null) {
+                    RemoteVideoView(
+                        videoTrack = remoteTrack,
+                        eglBaseContext = { HeSessionCoordinator.getEglBaseContext(applicationContext) },
+                        isInPipMode = isInPipMode,
+                        onManageClick = {
+                            notificationAccessEnabled = isNotificationListenerEnabled()
+                            showManageDialog = true
+                        }
+                    )
+                } else if (isInPipMode) {
+                    Box(modifier = Modifier.fillMaxSize().background(Color.Black))
+                }
+
+                if (!isInPipMode) {
                 // Diálogo discreto de gerenciamento do vínculo (acessível na LockedScreen)
                 if (showManageDialog) {
                     ManageConnectionDialog(
@@ -680,21 +701,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onDismissNotice = { HeSessionCoordinator.clearStatusNotice() }
                 )
-                }
-
-                // Renderizador único do vídeo remoto de H:
-                // - Em modo PiP nativo: ocupa 100% da janela (sem nenhuma UI do app E).
-                // - Com E aberto fora do PiP: miniatura discreta no canto superior direito.
-                val remoteTrack = sessionState.remoteVideoTrack
-                if (remoteTrack != null) {
-                    RemoteVideoPip(
-                        videoTrack = remoteTrack,
-                        eglBaseContext = { HeSessionCoordinator.getEglBaseContext(applicationContext) },
-                        fullBleed = isInPipMode
-                    )
-                } else if (isInPipMode) {
-                    Box(modifier = Modifier.fillMaxSize().background(Color.Black))
-                }
+                                }
             }
         }
     }

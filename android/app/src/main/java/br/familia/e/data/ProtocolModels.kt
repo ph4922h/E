@@ -39,7 +39,7 @@ object HeProtocol {
     const val MIN_ROOM_CODE_LENGTH = 6
     const val MAX_ROOM_CODE_LENGTH = 32
     const val MAX_DISPLAY_NAME_LENGTH = 40
-    const val MAX_MESSAGE_LENGTH = 280
+    const val MAX_MESSAGE_LENGTH = 4922
     const val MAX_SDP_LENGTH = 16000
     const val MAX_CANDIDATE_LENGTH = 2048
     const val MAX_SDP_MID_LENGTH = 64
