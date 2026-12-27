@@ -187,23 +187,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // Launcher de permissões runtime solicitadas no momento de aceitar chamada (signals/call)
-    private val callPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) {
-        val pendingReq = HeSessionCoordinator.uiState.value.incomingCallRequest
-        if (pendingReq == null) return@registerForActivityResult
-        val needsCamera = pendingReq.type == HeProtocol.TYPE_VIDEO_CALL
-        val micGranted = hasPermission(Manifest.permission.RECORD_AUDIO)
-        val camGranted = !needsCamera || hasPermission(Manifest.permission.CAMERA)
-        syncSystemPermissionsOnResume()
-        if (micGranted && camGranted) {
-            HeSessionCoordinator.acceptIncomingCallWithPermissions(applicationContext)
-        } else {
-            HeSessionCoordinator.rejectIncomingCall(applicationContext)
-        }
-    }
-
     private val runtimePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
@@ -639,29 +622,9 @@ class MainActivity : ComponentActivity() {
                     state = sessionState,
                     eglBaseContext = { HeSessionCoordinator.getEglBaseContext(applicationContext) },
                     onAcknowledgeMessage = { HeSessionCoordinator.acknowledgeMessage(applicationContext) },
-                    onAcceptCall = { handleAcceptIncomingCall() },
-                    onRejectCall = { HeSessionCoordinator.rejectIncomingCall(applicationContext) },
                     onDismissNotice = { HeSessionCoordinator.clearStatusNotice() }
                 )
             }
-        }
-    }
-
-    private fun handleAcceptIncomingCall() {
-        val req = HeSessionCoordinator.uiState.value.incomingCallRequest ?: return
-        val needsCamera = req.type == HeProtocol.TYPE_VIDEO_CALL
-        val missing = buildList {
-            if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
-                add(Manifest.permission.RECORD_AUDIO)
-            }
-            if (needsCamera && !hasPermission(Manifest.permission.CAMERA)) {
-                add(Manifest.permission.CAMERA)
-            }
-        }
-        if (missing.isNotEmpty()) {
-            callPermissionLauncher.launch(missing.toTypedArray())
-        } else {
-            HeSessionCoordinator.acceptIncomingCallWithPermissions(applicationContext)
         }
     }
 

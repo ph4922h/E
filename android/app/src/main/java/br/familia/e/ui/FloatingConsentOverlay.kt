@@ -19,7 +19,7 @@ import android.widget.TextView
 
 /**
  * Exibe um pop-up pequeno e centralizado diretamente sobre qualquer tela (via TYPE_APPLICATION_OVERLAY)
- * para solicitações de mensagem, microfone ou câmera+microfone quando o app E está em segundo plano.
+ * para exibição de mensagens de H quando o app E está em segundo plano.
  */
 class FloatingConsentOverlay(private val appContext: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -77,92 +77,6 @@ class FloatingConsentOverlay(private val appContext: Context) {
             card.addView(titleView, wrapParams(bottomMarginDp = 10))
             card.addView(bodyBox, matchWrapParams(bottomMarginDp = 14))
             card.addView(okBtn, matchWrapParams(heightDp = 46))
-
-            attachCard(card)
-        }
-    }
-
-    fun showCallRequest(
-        senderName: String,
-        isVideo: Boolean,
-        isTwoWay: Boolean,
-        onConfirm: () -> Unit,
-        onCancel: () -> Unit
-    ) {
-        mainHandler.post {
-            if (!canDrawOverlays()) return@post
-            dismissInternal()
-
-            val card = buildCardContainer()
-
-            val titleView = TextView(appContext).apply {
-                text = if (isVideo) {
-                    "$senderName pediu câmera e microfone"
-                } else {
-                    "$senderName pediu o microfone"
-                }
-                setTextColor(Color.parseColor("#E8EAED"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-                setTypeface(typeface, Typeface.BOLD)
-            }
-
-            val subtitleView = TextView(appContext).apply {
-                text = if (isTwoWay) {
-                    "Toque em Confirmar para iniciar (duas vias)."
-                } else {
-                    "Toque em Confirmar para liberar ou Cancelar para recusar."
-                }
-                setTextColor(Color.parseColor("#9AA0A6"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                setLineSpacing(dp(2).toFloat(), 1f)
-            }
-
-            val buttonsRow = LinearLayout(appContext).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.END
-            }
-
-            lateinit var cancelBtn: Button
-            lateinit var confirmBtn: Button
-
-            cancelBtn = buildButton(
-                label = "Cancelar",
-                bgColor = "#222834",
-                textColor = "#E8EAED"
-            ).apply {
-                setOnClickListener {
-                    isEnabled = false
-                    confirmBtn.isEnabled = false
-                    dismissInternal()
-                    onCancel()
-                }
-            }
-
-            confirmBtn = buildButton(
-                label = "Confirmar",
-                bgColor = "#22C55E",
-                textColor = "#FFFFFF"
-            ).apply {
-                setOnClickListener {
-                    isEnabled = false
-                    cancelBtn.isEnabled = false
-                    // Android 15 exige que o overlay ainda esteja visível no instante em que
-                    // o ForegroundService (câmera/microfone) chama startForeground().
-                    onConfirm()
-                    mainHandler.postDelayed({ dismissInternal() }, 450L)
-                }
-            }
-
-            val cancelParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply {
-                marginEnd = dp(8)
-            }
-            val confirmParams = LinearLayout.LayoutParams(0, dp(46), 1f)
-            buttonsRow.addView(cancelBtn, cancelParams)
-            buttonsRow.addView(confirmBtn, confirmParams)
-
-            card.addView(titleView, wrapParams(bottomMarginDp = 6))
-            card.addView(subtitleView, wrapParams(bottomMarginDp = 16))
-            card.addView(buttonsRow, matchWrapParams())
 
             attachCard(card)
         }

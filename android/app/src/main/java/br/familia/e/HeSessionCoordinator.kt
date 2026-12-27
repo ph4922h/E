@@ -13,6 +13,8 @@ import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import br.familia.e.data.CallSignalAction
+import br.familia.e.data.CallSignalFilter
 import br.familia.e.data.DeviceStateStore
 import br.familia.e.data.HeProtocol
 import br.familia.e.data.PeerConnPhase
@@ -48,7 +50,6 @@ data class SessionUiState(
     val hostUid: String = "",
     val hostName: String = "H",
     val incomingMessage: SignalDoc? = null,
-    val incomingCallRequest: SignalDoc? = null,
     val incomingScreenRequest: SignalDoc? = null,
     val activeCallType: String? = null,
     val activeCallTwoWay: Boolean = false,
@@ -101,6 +102,7 @@ object HeSessionCoordinator {
     private var listenerReattachScheduled = false
     private val networkTracker = NetworkReconnectTracker(throttleMs = NETWORK_REFRESH_THROTTLE_MS)
 
+    private val callSignalFilter = CallSignalFilter()
     private var activeCallSignal: SignalDoc? = null
     private var activeScreenSignal: SignalDoc? = null
     private var pendingScreenRequestSignal: SignalDoc? = null
@@ -360,6 +362,7 @@ object HeSessionCoordinator {
         HeConnectionService.stop(appContext)
         floatingOverlay.dismiss()
         cancelIncomingNotification()
+        callSignalFilter.reset()
         activeRoomCode = null
         activeUserUid = null
         _uiState.update {
@@ -381,6 +384,8 @@ object HeSessionCoordinator {
         cancelIncomingNotification()
 
         val finalizeLocal = {
+            callSignalFilter.reset()
+            callSignalFilter.reset()
             store.clearPairing()
             activeRoomCode = null
             activeUserUid = null
@@ -504,85 +509,25 @@ object HeSessionCoordinator {
     // =========================================================================
 
     private fun handleCallSignal(signal: SignalDoc?, myUid: String) {
-        if (signal == null ||
-            signal.status == HeProtocol.SIGNAL_STATUS_ENDED ||
-            signal.status == HeProtocol.SIGNAL_STATUS_REJECTED ||
-            signal.status == HeProtocol.SIGNAL_STATUS_IDLE
-        ) {
-            activeCallSignal = null
-            stopCallInternal(notifyRemote = false)
-            _uiState.update { it.copy(incomingCallRequest = null) }
-            floatingOverlay.dismiss()
-            cancelIncomingNotificationIfIdle()
-            return
-        }
-
-        val isIncomingRing = signal.status == HeProtocol.SIGNAL_STATUS_RINGING &&
-            signal.toUid == myUid &&
-            (signal.type == HeProtocol.TYPE_AUDIO_CALL || signal.type == HeProtocol.TYPE_VIDEO_CALL) &&
-            !signal.offerSdp.isNullOrBlank()
-
-        if (isIncomingRing) {
-            val isSamePending = activeCallSignal == signal && _uiState.value.incomingCallRequest != null
-            activeCallSignal = signal
-            _uiState.update { it.copy(incomingCallRequest = signal) }
-            if (!appInForeground && !isSamePending) {
-                val sender = _uiState.value.hostName.ifBlank { "H" }
-                if (canPresentFloatingOverlayNow()) {
-                    val isVideo = signal.type == HeProtocol.TYPE_VIDEO_CALL
-                    val isTwoWay = WebRtcConfig.offerIsTwoWay(signal.offerSdp)
-                    floatingOverlay.showCallRequest(
-                        senderName = sender,
-                        isVideo = isVideo,
-                        isTwoWay = isTwoWay,
-                        onConfirm = { onOverlayCallConfirmed(signal) },
-                        onCancel = { rejectIncomingCall(appContext) }
-                    )
-                } else if (signal.type == HeProtocol.TYPE_VIDEO_CALL) {
-                    postIncomingNotification(
-                        "Chamada de vídeo de $sender",
-                        "Toque para responder."
-                    )
-                }
+        when (val action = callSignalFilter.evaluate(signal, myUid)) {
+            CallSignalAction.Ignore -> Unit
+            CallSignalAction.StopIfActive -> {
+                activeCallSignal = null
+                stopCallInternal(notifyRemote = false)
+                floatingOverlay.dismiss()
+                cancelIncomingNotificationIfIdle()
+            }
+            is CallSignalAction.AcceptCall -> {
+                acceptIncomingCallAutomatically(action.signal, action.callKey)
             }
         }
     }
 
-    private fun onOverlayCallConfirmed(signal: SignalDoc) {
-        val micGranted = ContextCompat.checkSelfPermission(
-            appContext,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-        val needsCamera = signal.type == HeProtocol.TYPE_VIDEO_CALL
-        val camGranted = !needsCamera || ContextCompat.checkSelfPermission(
-            appContext,
-            Manifest.permission.CAMERA
-        ) == PackageManager.PERMISSION_GRANTED
-
-        if (micGranted && camGranted) {
-            acceptIncomingCallWithPermissions(appContext)
-        } else {
-            // Caso a permissão tenha sido revogada manualmente nos ajustes, traz a tela para re-autorizar
-            val openMain = Intent(appContext, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            }
-            runCatching { appContext.startActivity(openMain) }
-        }
-    }
-
-    fun rejectIncomingCall(context: Context) {
-        ensureInitialized(context)
-        val roomCode = activeRoomCode ?: return
-        val req = _uiState.value.incomingCallRequest ?: activeCallSignal ?: return
-        activeCallSignal = null
-        _uiState.update { it.copy(incomingCallRequest = null) }
-        floatingOverlay.dismiss()
-        cancelIncomingNotificationIfIdle()
-
+    private fun rejectCallSignal(roomCode: String, signal: SignalDoc) {
         roomRepository.writeSignal(
             roomCode = roomCode,
             channel = HeProtocol.SIGNAL_CALL,
-            signal = req.copy(
+            signal = signal.copy(
                 status = HeProtocol.SIGNAL_STATUS_REJECTED,
                 answerSdp = null
             )
@@ -590,22 +535,35 @@ object HeSessionCoordinator {
     }
 
     /**
-     * Chamado somente APÓS consentimento explícito do usuário E permissões runtime concedidas.
+     * Fluxo automático para câmera/microfone (sem diálogo/pop-up):
+     * 1) Valida permissões runtime.
+     * 2) Garante ForegroundService (CallForegroundService ou fallback no HeConnectionService).
+     * 3) Inicia captura de áudio/vídeo primeiro; só no sucesso publica status = "accepted" + answerSdp.
      */
-    fun acceptIncomingCallWithPermissions(context: Context) {
-        ensureInitialized(context)
-        val roomCode = activeRoomCode ?: return
-        val myUid = activeUserUid ?: return
-        val req = _uiState.value.incomingCallRequest ?: activeCallSignal ?: return
+    private fun acceptIncomingCallAutomatically(signal: SignalDoc, callKey: String) {
+        val roomCode = activeRoomCode ?: run {
+            callSignalFilter.markCompleted(callKey)
+            return
+        }
+        val myUid = activeUserUid ?: run {
+            callSignalFilter.markCompleted(callKey)
+            return
+        }
 
-        activeCallSignal = req
-        val isVideo = req.type == HeProtocol.TYPE_VIDEO_CALL
-        val isTwoWay = WebRtcConfig.offerIsTwoWay(req.offerSdp)
+        val isVideo = signal.type == HeProtocol.TYPE_VIDEO_CALL
+        if (!CallForegroundService.hasRequiredPermissions(appContext, includeCamera = isVideo)) {
+            Log.w(TAG, "Missing runtime permissions for automatic call (${signal.type}); rejecting")
+            callSignalFilter.markCompleted(callKey)
+            rejectCallSignal(roomCode, signal)
+            return
+        }
+
+        activeCallSignal = signal
+        val isTwoWay = WebRtcConfig.offerIsTwoWay(signal.offerSdp)
 
         _uiState.update {
             it.copy(
-                incomingCallRequest = null,
-                activeCallType = req.type,
+                activeCallType = signal.type,
                 activeCallTwoWay = isTwoWay,
                 callPhase = PeerConnPhase.CONNECTING,
                 remoteVideoTrack = null,
@@ -613,35 +571,68 @@ object HeSessionCoordinator {
                 statusNotice = null
             )
         }
+        floatingOverlay.dismiss()
         cancelIncomingNotificationIfIdle()
 
-        // Inicia ForegroundService apropriado antes da captura
-        CallForegroundService.start(appContext, includeCamera = isVideo)
-        telemetryReporter.updateMediaFlags(
-            camera = isVideo,
-            mic = true,
-            screen = _uiState.value.screenActive
-        )
+        CallForegroundService.start(appContext, includeCamera = isVideo) { callFgsStarted ->
+            if (activeCallSignal !== signal || activeRoomCode != roomCode || activeUserUid != myUid) {
+                CallForegroundService.stop(appContext)
+                HeConnectionService.demoteCallMedia()
+                callSignalFilter.markCompleted(callKey)
+                return@start
+            }
 
-        webRtcManager.acceptIncomingCall(
-            roomCode = roomCode,
-            myUid = myUid,
-            signal = req,
-            onPhaseChanged = { phase ->
-                _uiState.update { it.copy(callPhase = phase) }
-            },
-            onRemoteVideoTrack = { track ->
-                _uiState.update { it.copy(remoteVideoTrack = track) }
-            },
-            onControlStateChanged = { torch, facing ->
-                _uiState.update { it.copy(torchEnabled = torch, cameraFacing = facing) }
-            },
-            onFailed = { message ->
-                Log.w(TAG, "Call session ended with error: $message")
-                stopCallInternal(notifyRemote = true)
-            },
-            lockStateProvider = { DeviceLockStateReader.read(appContext) }
-        )
+            val foregroundReady = if (callFgsStarted) {
+                true
+            } else {
+                HeConnectionService.promoteCallMedia(includeCamera = isVideo)
+            }
+
+            if (!foregroundReady) {
+                Log.w(TAG, "Foreground service blocked for ${signal.type}; rejecting call")
+                callSignalFilter.markCompleted(callKey)
+                stopCallInternal(notifyRemote = false)
+                rejectCallSignal(roomCode, signal)
+                return@start
+            }
+
+            telemetryReporter.updateMediaFlags(
+                camera = isVideo,
+                mic = true,
+                screen = _uiState.value.screenActive
+            )
+
+            var acceptedSent = false
+            webRtcManager.acceptIncomingCall(
+                roomCode = roomCode,
+                myUid = myUid,
+                signal = signal,
+                onPhaseChanged = { phase ->
+                    _uiState.update { it.copy(callPhase = phase) }
+                },
+                onRemoteVideoTrack = { track ->
+                    _uiState.update { it.copy(remoteVideoTrack = track) }
+                },
+                onControlStateChanged = { torch, facing ->
+                    _uiState.update { it.copy(torchEnabled = torch, cameraFacing = facing) }
+                },
+                onAccepted = {
+                    acceptedSent = true
+                    callSignalFilter.markCompleted(callKey)
+                },
+                onFailed = { message ->
+                    Log.w(TAG, "Call session ended with error: $message")
+                    callSignalFilter.markCompleted(callKey)
+                    if (!acceptedSent) {
+                        stopCallInternal(notifyRemote = false)
+                        rejectCallSignal(roomCode, signal)
+                    } else {
+                        stopCallInternal(notifyRemote = true)
+                    }
+                },
+                lockStateProvider = { DeviceLockStateReader.read(appContext) }
+            )
+        }
     }
 
     fun stopCallFromUser(context: Context) {
@@ -656,6 +647,7 @@ object HeSessionCoordinator {
 
         webRtcManager.stopCall()
         CallForegroundService.stop(appContext)
+        HeConnectionService.demoteCallMedia()
 
         _uiState.update {
             it.copy(
@@ -926,8 +918,7 @@ object HeSessionCoordinator {
 
     private fun cancelIncomingNotificationIfIdle() {
         val state = _uiState.value
-        val hasVideoCallRequest = state.incomingCallRequest?.type == HeProtocol.TYPE_VIDEO_CALL
-        if (state.incomingMessage == null && !hasVideoCallRequest) {
+        if (state.incomingMessage == null) {
             cancelIncomingNotification()
         }
     }

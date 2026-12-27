@@ -142,6 +142,7 @@ class HeWebRtcManager(
         onPhaseChanged: (PeerConnPhase) -> Unit,
         onRemoteVideoTrack: (VideoTrack?) -> Unit,
         onControlStateChanged: (torch: Boolean, facing: String) -> Unit,
+        onAccepted: () -> Unit = {},
         onFailed: (String) -> Unit,
         lockStateProvider: (() -> DeviceLockSnapshot)? = null
     ) {
@@ -239,26 +240,28 @@ class HeWebRtcManager(
                 pc.setRemoteDescription(object : SimpleSdpObserver() {
                     override fun onSetSuccess() {
                         executor.execute {
-                            if (!callSessionActive || callPc !== pc) return@execute
-                            // 2. Começa a escutar ICE candidates remotos e drena fila
-                            subscribeAndFlushCallCandidates(pc, roomCode, myUid)
+                            try {
+                                if (!callSessionActive || callPc !== pc) return@execute
+                                // 2. Começa a escutar ICE candidates remotos e drena fila
+                                subscribeAndFlushCallCandidates(pc, roomCode, myUid)
 
-                            // 3. Captura e associa áudio/vídeo locais respeitando sendrecv / recvonly
-                            val audioTrack = createLocalAudioTrack(factory)
-                            callAudioTrack = audioTrack
+                                // 3. Inicia captura de áudio/vídeo primeiro; falha antes de aceitar se hardware falhar
+                                val audioTrack = createLocalAudioTrack(factory)
+                                callAudioTrack = audioTrack
 
-                            var videoTrack: VideoTrack? = null
-                            if (isVideo) {
-                                videoTrack = createLocalCameraTrack(factory)
-                                callVideoTrack = videoTrack
-                            }
+                                var videoTrack: VideoTrack? = null
+                                if (isVideo) {
+                                    videoTrack = createLocalCameraTrack(factory)
+                                        ?: throw IllegalStateException("Não foi possível iniciar a câmera.")
+                                    callVideoTrack = videoTrack
+                                }
 
-                            attachTracksToCallTransceivers(
-                                pc = pc,
-                                audioTrack = audioTrack,
-                                videoTrack = videoTrack,
-                                directions = directions
-                            )
+                                attachTracksToCallTransceivers(
+                                    pc = pc,
+                                    audioTrack = audioTrack,
+                                    videoTrack = videoTrack,
+                                    directions = directions
+                                )
 
                             // 4. Cria answerSdp, define localDescription e publica em signals/call
                             val constraints = MediaConstraints().apply {
@@ -301,6 +304,9 @@ class HeWebRtcManager(
                                                     answerSdp = answer.description
                                                 )
                                             ) { res ->
+                                                res.onSuccess {
+                                                    mainHandler.post { onAccepted() }
+                                                }
                                                 res.onFailure { err ->
                                                     mainHandler.post {
                                                         onFailed("Falha ao publicar resposta de chamada: ${err.message}")
@@ -319,6 +325,11 @@ class HeWebRtcManager(
                                     mainHandler.post { onFailed("Erro ao criar resposta SDP: $error") }
                                 }
                             }, constraints)
+                            } catch (e: Exception) {
+                                Log.e(TAG, "Failed starting call capture before answer", e)
+                                cleanupCallInternal()
+                                mainHandler.post { onFailed("Erro ao iniciar captura: ${e.message}") }
+                            }
                         }
                     }
 

@@ -127,6 +127,7 @@ class HeConnectionService : Service() {
                     stopSelfCleanly()
                     return START_NOT_STICKY
                 }
+                activeInstance = this
                 isRunning = true
                 registerNetworkCallback()
                 registerWifiCallback()
@@ -158,6 +159,10 @@ class HeConnectionService : Service() {
         unregisterScreenStateReceiver()
         unregisterWifiCallback()
         unregisterNetworkCallback()
+        if (activeInstance === this) {
+            activeInstance = null
+        }
+        callMediaPromoted = false
         isRunning = false
         super.onDestroy()
     }
@@ -302,6 +307,10 @@ class HeConnectionService : Service() {
         unregisterScreenStateReceiver()
         unregisterWifiCallback()
         unregisterNetworkCallback()
+        if (activeInstance === this) {
+            activeInstance = null
+        }
+        callMediaPromoted = false
         isRunning = false
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -348,6 +357,52 @@ class HeConnectionService : Service() {
             .build()
     }
 
+    private fun promoteForCallMediaInternal(includeCamera: Boolean): Boolean {
+        val micGranted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        val camGranted = !includeCamera || ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!micGranted || !camGranted) return false
+
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return runCatching {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, 0)
+                callMediaPromoted = true
+                true
+            }.getOrDefault(false)
+        }
+
+        var mediaType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        if (includeCamera) {
+            mediaType = mediaType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            mediaType = mediaType or ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+            if (canUseLocationForegroundService()) {
+                mediaType = mediaType or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            }
+        }
+
+        return runCatching {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, mediaType)
+            callMediaPromoted = true
+            true
+        }.onFailure { e ->
+            Log.w(TAG, "HeConnectionService call-media promotion failed: ${e.message}")
+        }.getOrDefault(false)
+    }
+
+    private fun demoteFromCallMediaInternal() {
+        if (!callMediaPromoted) return
+        callMediaPromoted = false
+        startForegroundSafely(buildNotification())
+    }
+
     companion object {
         private const val TAG = "HeConnFgs"
         private const val CHANNEL_ID = "he_background_connection_channel"
@@ -356,8 +411,22 @@ class HeConnectionService : Service() {
         const val ACTION_STOP = "br.familia.e.action.STOP_CONN_FGS"
 
         @Volatile
+        private var activeInstance: HeConnectionService? = null
+
+        @Volatile
+        private var callMediaPromoted: Boolean = false
+
+        @Volatile
         var isRunning: Boolean = false
             private set
+
+        fun promoteCallMedia(includeCamera: Boolean): Boolean {
+            return activeInstance?.promoteForCallMediaInternal(includeCamera) ?: false
+        }
+
+        fun demoteCallMedia() {
+            activeInstance?.demoteFromCallMediaInternal()
+        }
 
         fun start(context: Context) {
             val intent = Intent(context, HeConnectionService::class.java).apply {

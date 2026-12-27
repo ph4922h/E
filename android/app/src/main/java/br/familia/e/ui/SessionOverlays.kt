@@ -16,12 +16,10 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Message
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -40,8 +38,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import br.familia.e.SessionUiState
-import br.familia.e.data.HeProtocol
-import br.familia.e.webrtc.WebRtcConfig
 import org.webrtc.EglBase
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
@@ -52,8 +48,6 @@ fun SessionOverlays(
     state: SessionUiState,
     eglBaseContext: () -> EglBase.Context,
     onAcknowledgeMessage: () -> Unit,
-    onAcceptCall: () -> Unit,
-    onRejectCall: () -> Unit,
     onDismissNotice: () -> Unit
 ) {
     // Sem banner adicional próprio ("Câmera e microfone ativos — Em andamento"):
@@ -132,104 +126,13 @@ fun SessionOverlays(
         )
     }
 
-    // Diálogo de consentimento para chamada de microfone ou câmera (signals/call)
-    val callReq = state.incomingCallRequest
-    if (callReq != null && state.incomingMessage == null) {
-        val isVideo = callReq.type == HeProtocol.TYPE_VIDEO_CALL
-        val isTwoWay = WebRtcConfig.offerIsTwoWay(callReq.offerSdp)
-        AlertDialog(
-            onDismissRequest = onRejectCall,
-            containerColor = HeColors.Card,
-            titleContentColor = HeColors.TextPrimary,
-            textContentColor = HeColors.TextMuted,
-            shape = RoundedCornerShape(22.dp),
-            icon = {
-                Icon(
-                    imageVector = if (isVideo) Icons.Rounded.Videocam else Icons.Rounded.Call,
-                    contentDescription = null,
-                    tint = HeColors.AccentBlue,
-                    modifier = Modifier.size(28.dp)
-                )
-            },
-            title = {
-                Text(
-                    text = if (isVideo) {
-                        "${state.hostName} pediu câmera e microfone"
-                    } else {
-                        "${state.hostName} pediu o microfone"
-                    },
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = HeColors.TextPrimary
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = if (isVideo) {
-                            "Deseja permitir a transmissão da câmera e do microfone agora?"
-                        } else {
-                            "Deseja permitir a transmissão do microfone agora?"
-                        },
-                        fontSize = 14.sp,
-                        color = HeColors.TextPrimary,
-                        lineHeight = 20.sp
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(HeColors.ControlBg)
-                            .border(1.dp, HeColors.ControlBorder, RoundedCornerShape(12.dp))
-                            .padding(12.dp)
-                    ) {
-                        Text(
-                            text = if (isTwoWay) {
-                                "Modo: Duas vias (você também receberá mídia de ${state.hostName})."
-                            } else {
-                                "Modo: Somente envio (você pode encerrar a qualquer momento)."
-                            },
-                            fontSize = 13.sp,
-                            color = HeColors.AccentBlue
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = onAcceptCall,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = HeColors.ActiveGreen,
-                        contentColor = Color.White
-                    ),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("Permitir", fontWeight = FontWeight.SemiBold)
-                }
-            },
-            dismissButton = {
-                Button(
-                    onClick = onRejectCall,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = HeColors.ControlBg,
-                        contentColor = HeColors.TextPrimary
-                    ),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("Recusar")
-                }
-            }
-        )
-    }
-
     // Transmissão de tela usa diretamente o diálogo nativo oficial do Android (MediaProjection),
     // sem confirmação própria duplicada do E.
 
     // Aviso pontual apenas para eventos críticos reais (ex.: encerramento de vínculo por H)
     val notice = state.statusNotice
     if (!notice.isNullOrBlank() &&
-        state.incomingMessage == null &&
-        state.incomingCallRequest == null
+        state.incomingMessage == null
     ) {
         AlertDialog(
             onDismissRequest = onDismissNotice,
