@@ -2,6 +2,8 @@ package br.familia.e
 
 import android.Manifest
 import android.app.Activity
+import android.app.PictureInPictureParams
+import android.content.res.Configuration
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
@@ -71,6 +73,21 @@ import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.GoogleAuthProvider
 
 class MainActivity : ComponentActivity() {
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        val sessionState = HeSessionCoordinator.uiState.value
+        if (sessionState.activeCallType == HeProtocol.TYPE_VIDEO_CALL && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                enterPictureInPictureMode(PictureInPictureParams.Builder().build())
+            }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+    }
+
     private lateinit var store: DeviceStateStore
     private lateinit var roomRepository: RoomRepository
 

@@ -82,32 +82,14 @@ fun PermissionsScreen(
                 .fillMaxWidth()
                 .padding(horizontal = 20.dp, vertical = 18.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.Center
         ) {
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(HeColors.Card)
-                    .border(1.dp, HeColors.CardBorder, RoundedCornerShape(12.dp)),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = "E",
-                    color = HeColors.TextPrimary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-
             Text(
                 text = "Permissões",
                 color = HeColors.TextPrimary,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold
             )
-
-            Spacer(modifier = Modifier.size(40.dp))
         }
 
         LazyColumn(
@@ -244,28 +226,6 @@ private fun PermissionRectangleRow(
                         modifier = Modifier.size(14.dp)
                     )
                 }
-            }
-
-            Button(
-                onClick = onActivateClick,
-                enabled = !isGranted,
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = HeColors.ControlBg,
-                    contentColor = HeColors.TextPrimary,
-                    disabledContainerColor = HeColors.DisabledBg,
-                    disabledContentColor = HeColors.TextMuted
-                ),
-                modifier = Modifier
-                    .height(44.dp)
-                    .width(92.dp)
-            ) {
-                Text(
-                    text = if (isGranted) "Ativado" else "Ativar",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1
-                )
             }
         }
     }
