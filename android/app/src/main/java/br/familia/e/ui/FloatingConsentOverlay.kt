@@ -1,184 +1,123 @@
 package br.familia.e.ui
 
 import android.content.Context
-import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.util.Log
-import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
-import android.widget.Button
-import android.widget.LinearLayout
-import android.widget.TextView
 
 /**
- * Exibe um pop-up pequeno e centralizado diretamente sobre qualquer tela (via TYPE_APPLICATION_OVERLAY)
- * para exibição de mensagens de H quando o app E está em segundo plano.
+ * Exibe o pop-up unificado de mensagens de H diretamente sobre qualquer tela
+ * (via TYPE_APPLICATION_OVERLAY) quando o app E está em segundo plano, fora do app,
+ * em PiP ou durante transmissão de tela.
  */
 class FloatingConsentOverlay(private val appContext: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager =
         appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
-    private var currentView: View? = null
+    private var currentView: MessagePopupOverlayView? = null
+    private var currentParams: WindowManager.LayoutParams? = null
+    private var currentMessageKey: String? = null
 
     fun canDrawOverlays(): Boolean = Settings.canDrawOverlays(appContext)
 
+    fun isShowingMessage(): Boolean = currentView != null
+
+    fun isAnimating(): Boolean = currentView?.isAnimating() == true
+
     fun showMessage(
-        senderName: String,
+        messageKey: String,
         messageText: String,
-        onAcknowledge: () -> Unit
+        onConfirmImmediate: () -> Unit,
+        onAnimationComplete: () -> Unit,
+        onShowFailed: () -> Unit = {}
     ) {
         mainHandler.post {
-            if (!canDrawOverlays()) return@post
+            if (!canDrawOverlays()) {
+                onShowFailed()
+                return@post
+            }
+            // Evita recriar ou interromper a mesma mensagem se já estiver aberta ou animando
+            if (currentView != null && currentMessageKey == messageKey) {
+                return@post
+            }
+
             dismissInternal()
 
-            val card = buildCardContainer()
-
-            val titleView = TextView(appContext).apply {
-                text = "Mensagem de $senderName"
-                setTextColor(Color.parseColor("#E8EAED"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-                setTypeface(typeface, Typeface.BOLD)
-            }
-
-            val bodyBox = LinearLayout(appContext).apply {
-                orientation = LinearLayout.VERTICAL
-                background = roundedRect("#222834", "#323A4A", 14f)
-                val p = dp(12)
-                setPadding(p, p, p, p)
-            }
-
-            val bodyView = TextView(appContext).apply {
-                text = messageText
-                setTextColor(Color.parseColor("#E8EAED"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                setLineSpacing(dp(3).toFloat(), 1f)
-            }
-            bodyBox.addView(bodyView)
-
-            val okBtn = buildButton(
-                label = "OK",
-                bgColor = "#6B9EFF",
-                textColor = "#0B1220"
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
             ).apply {
-                setOnClickListener {
-                    dismissInternal()
-                    onAcknowledge()
-                }
+                gravity = Gravity.CENTER
             }
 
-            card.addView(titleView, wrapParams(bottomMarginDp = 10))
-            card.addView(bodyBox, matchWrapParams(bottomMarginDp = 14))
-            card.addView(okBtn, matchWrapParams(heightDp = 46))
+            lateinit var popupView: MessagePopupOverlayView
+            popupView = MessagePopupOverlayView(
+                context = appContext,
+                messageText = messageText,
+                onConfirmImmediate = onConfirmImmediate,
+                onAnimationStarted = {
+                    // Libera toques fora enquanto os corações terminam a explosão por 3500 ms
+                    if (currentView === popupView) {
+                        params.flags = params.flags or
+                            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                        runCatching { windowManager.updateViewLayout(popupView, params) }
+                    }
+                },
+                onAnimationComplete = {
+                    if (currentView === popupView) {
+                        dismissInternal()
+                    }
+                    onAnimationComplete()
+                }
+            )
 
-            attachCard(card)
+            try {
+                windowManager.addView(popupView, params)
+                currentView = popupView
+                currentParams = params
+                currentMessageKey = messageKey
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed adding floating message overlay: ${e.message}")
+                currentView = null
+                currentParams = null
+                currentMessageKey = null
+                onShowFailed()
+            }
         }
     }
 
-    fun dismiss() {
-        mainHandler.post { dismissInternal() }
+    /**
+     * Fecha o overlay. Se [onlyIfNotAnimating] for true, permite que a animação de
+     * explosão de corações de 3500 ms termine sem cortes ao ecoar ENDED ou abrir o app.
+     */
+    fun dismiss(onlyIfNotAnimating: Boolean = false) {
+        mainHandler.post {
+            if (onlyIfNotAnimating && currentView?.isAnimating() == true) {
+                return@post
+            }
+            dismissInternal()
+        }
     }
 
     private fun dismissInternal() {
-        val view = currentView ?: return
+        val view: View = currentView ?: return
         currentView = null
+        currentParams = null
+        currentMessageKey = null
         runCatching { windowManager.removeViewImmediate(view) }
             .onFailure { runCatching { windowManager.removeView(view) } }
     }
-
-    private fun attachCard(card: View) {
-        val displayWidth = appContext.resources.displayMetrics.widthPixels
-        val targetWidth = minOf((displayWidth * 0.88f).toInt(), dp(360))
-        val params = WindowManager.LayoutParams(
-            targetWidth,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_DIM_BEHIND,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.CENTER
-            dimAmount = 0.45f
-        }
-        try {
-            windowManager.addView(card, params)
-            currentView = card
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed adding floating consent overlay: ${e.message}")
-            currentView = null
-        }
-    }
-
-    private fun buildCardContainer(): LinearLayout {
-        return LinearLayout(appContext).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedRect("#161A22", "#272D3A", 20f)
-            val pad = dp(20)
-            setPadding(pad, pad, pad, pad)
-            elevation = dp(12).toFloat()
-        }
-    }
-
-    private fun buildButton(label: String, bgColor: String, textColor: String): Button {
-        return Button(appContext).apply {
-            text = label
-            isAllCaps = false
-            setTextColor(Color.parseColor(textColor))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setTypeface(typeface, Typeface.BOLD)
-            background = roundedRect(bgColor, null, 12f)
-            stateListAnimator = null
-        }
-    }
-
-    private fun roundedRect(fillHex: String, strokeHex: String?, radiusDp: Float): GradientDrawable {
-        return GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dpF(radiusDp)
-            setColor(Color.parseColor(fillHex))
-            if (strokeHex != null) {
-                setStroke(dp(1), Color.parseColor(strokeHex))
-            }
-        }
-    }
-
-    private fun wrapParams(bottomMarginDp: Int = 0): LinearLayout.LayoutParams {
-        return LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply {
-            bottomMargin = dp(bottomMarginDp)
-        }
-    }
-
-    private fun matchWrapParams(heightDp: Int? = null, bottomMarginDp: Int = 0): LinearLayout.LayoutParams {
-        return LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            heightDp?.let { dp(it) } ?: LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply {
-            bottomMargin = dp(bottomMarginDp)
-        }
-    }
-
-    private fun dp(value: Int): Int =
-        TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_DIP,
-            value.toFloat(),
-            appContext.resources.displayMetrics
-        ).toInt()
-
-    private fun dpF(value: Float): Float =
-        TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_DIP,
-            value,
-            appContext.resources.displayMetrics
-        )
 
     companion object {
         private const val TAG = "HeFloatingOverlay"

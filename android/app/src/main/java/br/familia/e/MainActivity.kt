@@ -16,6 +16,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
+import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -41,6 +42,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -59,6 +61,7 @@ import br.familia.e.ui.LockedScreen
 import br.familia.e.ui.ManageConnectionDialog
 import br.familia.e.ui.OnboardingScreen
 import br.familia.e.ui.PermissionsScreen
+import br.familia.e.ui.RemoteVideoPip
 import br.familia.e.ui.SessionOverlays
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
@@ -74,18 +77,36 @@ import com.google.firebase.auth.GoogleAuthProvider
 
 class MainActivity : ComponentActivity() {
 
+    private var isInPipMode by mutableStateOf(false)
+
+    private fun buildPipParams(hasRemoteVideo: Boolean): PictureInPictureParams {
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(9, 16))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(hasRemoteVideo)
+            builder.setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         val sessionState = HeSessionCoordinator.uiState.value
-        if (sessionState.activeCallType == HeProtocol.TYPE_VIDEO_CALL && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val hasRemoteVideo = sessionState.remoteVideoTrack != null
+        if (hasRemoteVideo &&
+            !isInPipMode &&
+            Build.VERSION.SDK_INT in Build.VERSION_CODES.O until Build.VERSION_CODES.S
+        ) {
             runCatching {
-                enterPictureInPictureMode(PictureInPictureParams.Builder().build())
+                enterPictureInPictureMode(buildPipParams(hasRemoteVideo = true))
             }
         }
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipMode = isInPictureInPictureMode
+        HeSessionCoordinator.setPipMode(isInPictureInPictureMode)
     }
 
     private lateinit var store: DeviceStateStore
@@ -269,6 +290,8 @@ class MainActivity : ComponentActivity() {
         store = DeviceStateStore(this)
         roomRepository = RoomRepository()
         HeSessionCoordinator.ensureInitialized(applicationContext)
+        isInPipMode = isInPictureInPictureMode
+        HeSessionCoordinator.setPipMode(isInPipMode)
 
         stage = store.getStage()
         grantedPermissions = store.getGrantedPermissions()
@@ -359,7 +382,18 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            LaunchedEffect(sessionState.remoteVideoTrack) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    runCatching {
+                        setPictureInPictureParams(
+                            buildPipParams(hasRemoteVideo = sessionState.remoteVideoTrack != null)
+                        )
+                    }
+                }
+            }
+
             Box(modifier = Modifier.fillMaxSize()) {
+                if (!isInPipMode) {
                 when (stage) {
                     AppStage.LOCKED -> LockedScreen(
                         onManageClick = {
@@ -637,10 +671,30 @@ class MainActivity : ComponentActivity() {
                 // Overlays globais (sobrepõem qualquer tela, inclusive LockedScreen)
                 SessionOverlays(
                     state = sessionState,
-                    eglBaseContext = { HeSessionCoordinator.getEglBaseContext(applicationContext) },
-                    onAcknowledgeMessage = { HeSessionCoordinator.acknowledgeMessage(applicationContext) },
+                    messageKeyProvider = { HeSessionCoordinator.messageKey(it) },
+                    onAcknowledgeMessageImmediate = { signal ->
+                        HeSessionCoordinator.acknowledgeMessageImmediate(applicationContext, signal)
+                    },
+                    onMessageAnimationComplete = { key ->
+                        HeSessionCoordinator.finishMessagePresentation(key)
+                    },
                     onDismissNotice = { HeSessionCoordinator.clearStatusNotice() }
                 )
+                }
+
+                // Renderizador único do vídeo remoto de H:
+                // - Em modo PiP nativo: ocupa 100% da janela (sem nenhuma UI do app E).
+                // - Com E aberto fora do PiP: miniatura discreta no canto superior direito.
+                val remoteTrack = sessionState.remoteVideoTrack
+                if (remoteTrack != null) {
+                    RemoteVideoPip(
+                        videoTrack = remoteTrack,
+                        eglBaseContext = { HeSessionCoordinator.getEglBaseContext(applicationContext) },
+                        fullBleed = isInPipMode
+                    )
+                } else if (isInPipMode) {
+                    Box(modifier = Modifier.fillMaxSize().background(Color.Black))
+                }
             }
         }
     }

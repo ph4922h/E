@@ -1,12 +1,11 @@
 package br.familia.e.ui
 
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearOutSlowInEasing
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Image
+import android.graphics.Color as AndroidColor
+import android.graphics.drawable.ColorDrawable
+import android.view.ViewGroup
+import android.view.WindowManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,14 +14,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Notifications
@@ -36,29 +33,31 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import br.familia.e.R
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import br.familia.e.SessionUiState
-import kotlin.math.cos
-import kotlin.math.sin
-import kotlin.random.Random
+import br.familia.e.data.SignalDoc
+import br.familia.e.data.UnpairPasswordVerifier
 import org.webrtc.EglBase
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
@@ -67,88 +66,65 @@ import org.webrtc.VideoTrack
 @Composable
 fun SessionOverlays(
     state: SessionUiState,
-    eglBaseContext: () -> EglBase.Context,
-    onAcknowledgeMessage: () -> Unit,
+    messageKeyProvider: (SignalDoc) -> String,
+    onAcknowledgeMessageImmediate: (SignalDoc) -> Unit,
+    onMessageAnimationComplete: (String) -> Unit,
     onDismissNotice: () -> Unit
 ) {
-    if (state.remoteVideoTrack != null) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
-        ) {
-            RemoteVideoPip(
-                videoTrack = state.remoteVideoTrack,
-                eglBaseContext = eglBaseContext
-            )
+    // Modal de mensagem na tela (signals/message) — usa exatamente o mesmo
+    // MessagePopupOverlayView exibido em segundo plano/sobre outros apps.
+    val msg = state.incomingMessage
+    val msgText = msg?.messageText
+    if (msg != null && !msgText.isNullOrBlank() && !state.messagePopupInOverlay) {
+        val messageKey = remember(msg) { messageKeyProvider(msg) }
+        key(messageKey) {
+            Dialog(
+                onDismissRequest = { /* Exige toque no coração */ },
+                properties = DialogProperties(
+                    usePlatformDefaultWidth = false,
+                    decorFitsSystemWindows = false,
+                    dismissOnBackPress = false,
+                    dismissOnClickOutside = false
+                )
+            ) {
+                val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+                SideEffect {
+                    dialogWindow?.setDimAmount(0f)
+                    dialogWindow?.setBackgroundDrawable(ColorDrawable(AndroidColor.TRANSPARENT))
+                    dialogWindow?.setLayout(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                }
+
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        MessagePopupOverlayView(
+                            context = ctx,
+                            messageText = msgText,
+                            onConfirmImmediate = {
+                                onAcknowledgeMessageImmediate(msg)
+                            },
+                            onAnimationStarted = {
+                                dialogWindow?.addFlags(
+                                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                                )
+                            },
+                            onAnimationComplete = {
+                                onMessageAnimationComplete(messageKey)
+                            }
+                        )
+                    }
+                )
+            }
         }
     }
 
-    // Modal de mensagem na tela (signals/message)
-    val msg = state.incomingMessage
-    val msgText = msg?.messageText
-    if (msg != null && !msgText.isNullOrBlank()) {
-        var isAnimating by remember { mutableStateOf(false) }
-        var isConfirmed by remember { mutableStateOf(false) }
-
-        AlertDialog(
-            onDismissRequest = { /* Exige toque no coração */ },
-            containerColor = HeColors.Card,
-            titleContentColor = HeColors.TextPrimary,
-            textContentColor = HeColors.TextPrimary,
-            shape = RoundedCornerShape(22.dp),
-            title = null,
-            text = {
-                val scrollState = rememberScrollState()
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 240.dp)
-                        .verticalScroll(scrollState)
-                        .padding(vertical = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = msgText,
-                        fontSize = 16.sp,
-                        lineHeight = 22.sp,
-                        color = HeColors.TextPrimary
-                    )
-                }
-            },
-            confirmButton = {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    HeartExplosionButton(
-                        enabled = !isConfirmed,
-                        onClick = {
-                            if (!isConfirmed && !isAnimating) {
-                                isAnimating = true
-                                isConfirmed = true
-                            }
-                        },
-                        onAnimationFinished = {
-                            onAcknowledgeMessage()
-                        }
-                    )
-                }
-            }
-        )
-    }
-
-    // Transmissão de tela usa diretamente o diálogo nativo oficial do Android (MediaProjection),
-    // sem confirmação própria duplicada do E.
-
     // Aviso pontual apenas para eventos críticos reais (ex.: encerramento de vínculo por H)
     val notice = state.statusNotice
-    if (!notice.isNullOrBlank() &&
-        state.incomingMessage == null
-    ) {
+    if (!notice.isNullOrBlank() && state.incomingMessage == null) {
         AlertDialog(
             onDismissRequest = onDismissNotice,
             containerColor = HeColors.Card,
@@ -188,79 +164,6 @@ fun SessionOverlays(
 }
 
 @Composable
-private fun HeartExplosionButton(
-    enabled: Boolean,
-    onClick: () -> Unit,
-    onAnimationFinished: () -> Unit
-) {
-    var animating by remember { mutableStateOf(false) }
-    val progress = remember { Animatable(0f) }
-
-    LaunchedEffect(animating) {
-        if (animating) {
-            progress.animateTo(
-                targetValue = 1f,
-                animationSpec = tween(durationMillis = 2000, easing = LinearOutSlowInEasing)
-            )
-            onAnimationFinished()
-        }
-    }
-
-    Box(
-        modifier = Modifier
-            .size(72.dp)
-            .clickable(enabled = enabled && !animating) {
-                animating = true
-                onClick()
-            },
-        contentAlignment = Alignment.Center
-    ) {
-        if (animating) {
-            val p = progress.value
-            val particles = remember {
-                List(12) { i ->
-                    val angle = i * (360f / 12f) + Random.nextFloat() * 15f
-                    val distance = 60f + Random.nextFloat() * 40f
-                    val scale = 0.3f + Random.nextFloat() * 0.4f
-                    Triple(angle, distance, scale)
-                }
-            }
-            particles.forEach { (angle, dist, baseScale) ->
-                val rad = Math.toRadians(angle.toDouble())
-                val currentDist = dist * p
-                val x = (currentDist * cos(rad)).toFloat()
-                val y = (currentDist * sin(rad)).toFloat()
-                val alpha = (1f - p).coerceIn(0f, 1f)
-                val scale = baseScale * (1f + p * 0.5f)
-
-                Image(
-                    painter = painterResource(id = R.drawable.ic_pixel_heart),
-                    contentDescription = null,
-                    modifier = Modifier
-                        .size(24.dp)
-                        .graphicsLayer(
-                            translationX = x,
-                            translationY = y,
-                            scaleX = scale,
-                            scaleY = scale
-                        )
-                        .alpha(alpha)
-                )
-            }
-        }
-
-        val mainScale = if (animating) 1f + 0.2f * kotlin.math.sin(progress.value * Math.PI.toFloat()) else 1f
-        Image(
-            painter = painterResource(id = R.drawable.ic_pixel_heart),
-            contentDescription = "Confirmar",
-            modifier = Modifier
-                .size(48.dp)
-                .graphicsLayer(scaleX = mainScale, scaleY = mainScale)
-        )
-    }
-}
-
-@Composable
 fun ManageConnectionDialog(
     roomCode: String,
     hostName: String,
@@ -280,7 +183,11 @@ fun ManageConnectionDialog(
 
     if (showPasswordDialog) {
         AlertDialog(
-            onDismissRequest = { showPasswordDialog = false; passwordInput = ""; passwordError = false },
+            onDismissRequest = {
+                showPasswordDialog = false
+                passwordInput = ""
+                passwordError = false
+            },
             containerColor = HeColors.Card,
             titleContentColor = HeColors.TextPrimary,
             textContentColor = HeColors.TextMuted,
@@ -291,7 +198,8 @@ fun ManageConnectionDialog(
                         text = "Senha:",
                         fontSize = 18.sp,
                         fontWeight = FontWeight.Bold,
-                        color = HeColors.TextPrimary
+                        color = HeColors.TextPrimary,
+                        textAlign = TextAlign.Center
                     )
                 }
             },
@@ -309,6 +217,7 @@ fun ManageConnectionDialog(
                         },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         placeholder = { Text("Digite a senha", color = HeColors.TextMuted) },
                         isError = passwordError,
                         colors = OutlinedTextFieldDefaults.colors(
@@ -337,7 +246,11 @@ fun ManageConnectionDialog(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Button(
-                        onClick = { showPasswordDialog = false; passwordInput = ""; passwordError = false },
+                        onClick = {
+                            showPasswordDialog = false
+                            passwordInput = ""
+                            passwordError = false
+                        },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = HeColors.ControlBg,
                             contentColor = HeColors.TextPrimary
@@ -349,7 +262,7 @@ fun ManageConnectionDialog(
                     }
                     Button(
                         onClick = {
-                            if (passwordInput.trim() == "familia123") {
+                            if (UnpairPasswordVerifier.verify(passwordInput)) {
                                 showPasswordDialog = false
                                 passwordInput = ""
                                 passwordError = false
@@ -383,8 +296,8 @@ fun ManageConnectionDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    text = "Sala: ${roomCode.ifBlank { "—" }}",
-                    fontSize = 15.sp,
+                    text = roomCode.ifBlank { "—" },
+                    fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = HeColors.TextPrimary,
                     modifier = Modifier.padding(vertical = 4.dp)
@@ -501,10 +414,17 @@ fun ManageConnectionDialog(
     )
 }
 
+/**
+ * Renderizador único do vídeo remoto recebido de H.
+ * - Quando [fullBleed] = false: miniatura discreta no canto superior direito dentro do app E.
+ * - Quando [fullBleed] = true: preenche 100% da janela nativa de Picture-in-Picture do Android
+ *   (nenhum elemento da interface do app E aparece dentro do PiP).
+ */
 @Composable
-private fun RemoteVideoPip(
+fun RemoteVideoPip(
     videoTrack: VideoTrack,
-    eglBaseContext: () -> EglBase.Context
+    eglBaseContext: () -> EglBase.Context,
+    fullBleed: Boolean
 ) {
     val context = LocalContext.current
     val renderer = remember {
@@ -512,6 +432,7 @@ private fun RemoteVideoPip(
             init(eglBaseContext(), null)
             setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
             setEnableHardwareScaler(true)
+            setMirror(false)
             setZOrderMediaOverlay(true)
         }
     }
@@ -529,22 +450,38 @@ private fun RemoteVideoPip(
         }
     }
 
-    Box(
-        modifier = Modifier.fillMaxWidth(),
-        contentAlignment = Alignment.TopEnd
-    ) {
+    if (fullBleed) {
         Box(
             modifier = Modifier
-                .width(116.dp)
-                .height(164.dp)
-                .clip(RoundedCornerShape(16.dp))
+                .fillMaxSize()
                 .background(Color.Black)
-                .border(1.dp, HeColors.CardBorder, RoundedCornerShape(16.dp))
         ) {
             AndroidView(
                 factory = { renderer },
                 modifier = Modifier.fillMaxSize()
             )
+        }
+    } else {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            contentAlignment = Alignment.TopEnd
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(116.dp)
+                    .height(164.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.Black)
+                    .border(1.dp, HeColors.CardBorder, RoundedCornerShape(16.dp))
+            ) {
+                AndroidView(
+                    factory = { renderer },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
         }
     }
 }

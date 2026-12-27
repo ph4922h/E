@@ -30,6 +30,8 @@ import br.familia.e.telemetry.NetworkReconnectTracker
 import br.familia.e.telemetry.NetworkTransition
 import br.familia.e.telemetry.TelemetryReporter
 import br.familia.e.ui.FloatingConsentOverlay
+import br.familia.e.ui.FloatingVideoOverlay
+import br.familia.e.ui.HeartFireworkSimulation
 import br.familia.e.webrtc.HeWebRtcManager
 import br.familia.e.webrtc.WebRtcConfig
 import com.google.firebase.FirebaseApp
@@ -61,7 +63,8 @@ data class SessionUiState(
     val cameraFacing: String = "back",
     val statusNotice: String? = null,
     val unpairEventSeq: Long = 0L,
-    val screenLaunchRequestSeq: Long = 0L
+    val screenLaunchRequestSeq: Long = 0L,
+    val messagePopupInOverlay: Boolean = false
 )
 
 /**
@@ -81,6 +84,9 @@ object HeSessionCoordinator {
     private var appInForeground: Boolean = false
 
     @Volatile
+    private var isInPipMode: Boolean = false
+
+    @Volatile
     private var initialized = false
     private lateinit var appContext: Context
     private lateinit var store: DeviceStateStore
@@ -88,6 +94,7 @@ object HeSessionCoordinator {
     private lateinit var webRtcManager: HeWebRtcManager
     private lateinit var telemetryReporter: TelemetryReporter
     private lateinit var floatingOverlay: FloatingConsentOverlay
+    private lateinit var floatingVideoOverlay: FloatingVideoOverlay
 
     private const val REATTACH_DELAY_MS = 5_000L
     private const val NETWORK_REFRESH_THROTTLE_MS = 5_000L
@@ -107,6 +114,11 @@ object HeSessionCoordinator {
     private var activeScreenSignal: SignalDoc? = null
     private var pendingScreenRequestSignal: SignalDoc? = null
 
+    private var activeConfirmingMessageKey: String? = null
+    private var ackedMessageKey: String? = null
+    private var messageFinishFallbackRunnable: Runnable? = null
+    private var pendingVideoOverlayRunnable: Runnable? = null
+
     @Synchronized
     fun ensureInitialized(context: Context) {
         if (initialized) return
@@ -122,6 +134,7 @@ object HeSessionCoordinator {
             }
         }
         floatingOverlay = FloatingConsentOverlay(appContext)
+        floatingVideoOverlay = FloatingVideoOverlay(appContext)
         ensureIncomingChannel()
         initialized = true
     }
@@ -133,14 +146,96 @@ object HeSessionCoordinator {
 
     fun isAppInForeground(): Boolean = appInForeground
 
+    fun isInPipMode(): Boolean = isInPipMode
+
+    fun setPipMode(inPipMode: Boolean) {
+        val changed = isInPipMode != inPipMode
+        isInPipMode = inPipMode
+        if (!initialized) return
+        if (inPipMode) {
+            // No modo PiP apenas o vídeo de H é exibido dentro da janela do sistema;
+            // mensagens pendentes usam o overlay unificado por cima.
+            cancelPendingVideoOverlayShow()
+            floatingVideoOverlay.dismiss()
+            val msg = _uiState.value.incomingMessage
+            val text = msg?.messageText
+            if (msg != null && !text.isNullOrBlank() && activeConfirmingMessageKey == null && canPresentFloatingOverlayNow()) {
+                showMessageInOverlay(msg, text)
+            }
+        } else if (changed) {
+            syncRemoteVideoOverlay(fromForegroundTransition = false)
+        }
+    }
+
     fun setAppForeground(inForeground: Boolean) {
+        val wasForeground = appInForeground
         appInForeground = inForeground
-        if (inForeground && initialized) {
-            floatingOverlay.dismiss()
+        if (!initialized) return
+        if (inForeground) {
+            cancelPendingVideoOverlayShow()
+            floatingVideoOverlay.dismiss()
+            floatingOverlay.dismiss(onlyIfNotAnimating = true)
+            if (!floatingOverlay.isAnimating()) {
+                _uiState.update { it.copy(messagePopupInOverlay = false) }
+            }
             cancelIncomingNotification()
             if (activeRoomCode != null && activeUserUid != null) {
                 telemetryReporter.onDeviceLockStateChanged()
             }
+        } else {
+            val msg = _uiState.value.incomingMessage
+            val text = msg?.messageText
+            if (msg != null && !text.isNullOrBlank() && activeConfirmingMessageKey == null) {
+                val key = messageKey(msg)
+                if (ackedMessageKey != key) {
+                    if (canPresentFloatingOverlayNow()) {
+                        showMessageInOverlay(msg, text)
+                    } else {
+                        val sender = _uiState.value.hostName.ifBlank { "H" }
+                        postIncomingNotification("Mensagem de $sender", text.take(100))
+                    }
+                }
+            }
+            syncRemoteVideoOverlay(fromForegroundTransition = wasForeground)
+        }
+    }
+
+    private fun cancelPendingVideoOverlayShow() {
+        pendingVideoOverlayRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingVideoOverlayRunnable = null
+    }
+
+    private fun syncRemoteVideoOverlay(fromForegroundTransition: Boolean = false) {
+        if (!initialized) return
+        val track = _uiState.value.remoteVideoTrack
+        if (track == null || appInForeground || isInPipMode) {
+            cancelPendingVideoOverlayShow()
+            floatingVideoOverlay.dismiss()
+            return
+        }
+        if (!canPresentFloatingOverlayNow()) {
+            cancelPendingVideoOverlayShow()
+            floatingVideoOverlay.dismiss()
+            return
+        }
+
+        val showAction = Runnable {
+            pendingVideoOverlayRunnable = null
+            val currentTrack = _uiState.value.remoteVideoTrack
+            if (currentTrack != null && !appInForeground && !isInPipMode && canPresentFloatingOverlayNow()) {
+                floatingVideoOverlay.show(currentTrack, webRtcManager.getEglBaseContext())
+            } else {
+                floatingVideoOverlay.dismiss()
+            }
+        }
+
+        cancelPendingVideoOverlayShow()
+        if (fromForegroundTransition) {
+            // Pequeno atraso evita janela duplicada/piscar durante transição para PiP nativo
+            pendingVideoOverlayRunnable = showAction
+            mainHandler.postDelayed(showAction, 200L)
+        } else {
+            showAction.run()
         }
     }
 
@@ -164,6 +259,7 @@ object HeSessionCoordinator {
             return
         }
         val snapshot = telemetryReporter.onDeviceLockStateChanged(action)
+        syncRemoteVideoOverlay(fromForegroundTransition = false)
         Log.d(TAG, "Lock state updated ($reason): status=${snapshot.status}")
     }
 
@@ -360,7 +456,10 @@ object HeSessionCoordinator {
         TelemetryWakeReceiver.cancelTaskRecoveryAlarm(appContext)
         telemetryReporter.stop()
         HeConnectionService.stop(appContext)
+        cancelPendingVideoOverlayShow()
+        floatingVideoOverlay.dismiss()
         floatingOverlay.dismiss()
+        clearMessageConfirmState()
         cancelIncomingNotification()
         callSignalFilter.reset()
         activeRoomCode = null
@@ -380,11 +479,13 @@ object HeSessionCoordinator {
         TelemetryWakeReceiver.cancelTaskRecoveryAlarm(appContext)
         telemetryReporter.stop()
         HeConnectionService.stop(appContext)
+        cancelPendingVideoOverlayShow()
+        floatingVideoOverlay.dismiss()
         floatingOverlay.dismiss()
+        clearMessageConfirmState()
         cancelIncomingNotification()
 
         val finalizeLocal = {
-            callSignalFilter.reset()
             callSignalFilter.reset()
             store.clearPairing()
             activeRoomCode = null
@@ -434,6 +535,10 @@ object HeSessionCoordinator {
             detachListeners()
             telemetryReporter.stop()
             HeConnectionService.stop(appContext)
+            cancelPendingVideoOverlayShow()
+            floatingVideoOverlay.dismiss()
+            floatingOverlay.dismiss()
+            clearMessageConfirmState()
             cancelIncomingNotification()
             store.clearPairing()
             activeRoomCode = null
@@ -462,6 +567,9 @@ object HeSessionCoordinator {
     // 2. Mensagens na tela (signals/message)
     // =========================================================================
 
+    fun messageKey(signal: SignalDoc): String =
+        "${signal.fromUid}|${signal.toUid}|${signal.messageText.orEmpty()}"
+
     private fun handleMessageSignal(signal: SignalDoc?, myUid: String) {
         val text = signal?.messageText
         val shouldShow = signal != null &&
@@ -470,38 +578,111 @@ object HeSessionCoordinator {
             signal.toUid == myUid &&
             !text.isNullOrBlank()
 
-        if (shouldShow && text != null) {
+        if (shouldShow) {
+            val key = messageKey(signal)
+            // Evita reexibir ou cortar animação da mesma mensagem já confirmada
+            if (activeConfirmingMessageKey == key || ackedMessageKey == key) {
+                return
+            }
             _uiState.update { it.copy(incomingMessage = signal) }
-            if (!appInForeground) {
-                val sender = _uiState.value.hostName.ifBlank { "H" }
+            if (!appInForeground || isInPipMode) {
                 if (canPresentFloatingOverlayNow()) {
-                    floatingOverlay.showMessage(sender, text) {
-                        acknowledgeMessage(appContext)
-                    }
+                    showMessageInOverlay(signal, text)
                 } else {
+                    val sender = _uiState.value.hostName.ifBlank { "H" }
                     postIncomingNotification("Mensagem de $sender", text.take(100))
                 }
             }
         } else {
-            _uiState.update { it.copy(incomingMessage = null) }
-            floatingOverlay.dismiss()
+            // Se há uma animação de explosão em curso, ignora o eco ENDED até os 3500 ms acabarem
+            if (activeConfirmingMessageKey != null) {
+                return
+            }
+            ackedMessageKey = null
+            _uiState.update {
+                it.copy(
+                    incomingMessage = null,
+                    messagePopupInOverlay = false
+                )
+            }
+            floatingOverlay.dismiss(onlyIfNotAnimating = true)
             cancelIncomingNotificationIfIdle()
         }
     }
 
-    fun acknowledgeMessage(context: Context) {
-        ensureInitialized(context)
-        val roomCode = activeRoomCode ?: return
-        val msg = _uiState.value.incomingMessage ?: return
-        _uiState.update { it.copy(incomingMessage = null) }
-        floatingOverlay.dismiss()
-        cancelIncomingNotificationIfIdle()
+    private fun showMessageInOverlay(signal: SignalDoc, text: String) {
+        val key = messageKey(signal)
+        _uiState.update { it.copy(messagePopupInOverlay = true) }
+        floatingOverlay.showMessage(
+            messageKey = key,
+            messageText = text,
+            onConfirmImmediate = {
+                acknowledgeMessageImmediate(appContext, signal)
+            },
+            onAnimationComplete = {
+                finishMessagePresentation(key)
+            },
+            onShowFailed = {
+                _uiState.update { it.copy(messagePopupInOverlay = false) }
+                val sender = _uiState.value.hostName.ifBlank { "H" }
+                postIncomingNotification("Mensagem de $sender", text.take(100))
+            }
+        )
+    }
 
+    fun acknowledgeMessageImmediate(context: Context, signal: SignalDoc) {
+        ensureInitialized(context)
+        val key = messageKey(signal)
+        // Bloqueia confirmações duplicadas por toques rápidos
+        if (ackedMessageKey == key || activeConfirmingMessageKey == key) {
+            return
+        }
+        ackedMessageKey = key
+        activeConfirmingMessageKey = key
+        cancelIncomingNotification()
+
+        // Fallback de segurança caso a View seja destacada antes do término da animação (ex.: sair do app durante explosão)
+        messageFinishFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        val fallback = Runnable { finishMessagePresentation(key) }
+        messageFinishFallbackRunnable = fallback
+        mainHandler.postDelayed(fallback, HeartFireworkSimulation.TOTAL_DURATION_MS + 600L)
+
+        val roomCode = activeRoomCode ?: return
         roomRepository.writeSignal(
             roomCode = roomCode,
             channel = HeProtocol.SIGNAL_MESSAGE,
-            signal = msg.copy(status = HeProtocol.SIGNAL_STATUS_ENDED)
+            signal = signal.copy(status = HeProtocol.SIGNAL_STATUS_ENDED)
         )
+    }
+
+    fun finishMessagePresentation(messageKey: String) {
+        if (activeConfirmingMessageKey != messageKey && ackedMessageKey != messageKey) {
+            return
+        }
+        messageFinishFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        messageFinishFallbackRunnable = null
+        activeConfirmingMessageKey = null
+        val currentMsg = _uiState.value.incomingMessage
+        val shouldClearCurrent = currentMsg == null || messageKey(currentMsg) == messageKey
+        if (shouldClearCurrent) {
+            _uiState.update {
+                it.copy(
+                    incomingMessage = null,
+                    messagePopupInOverlay = false
+                )
+            }
+        } else {
+            _uiState.update { it.copy(messagePopupInOverlay = false) }
+        }
+        floatingOverlay.dismiss(onlyIfNotAnimating = false)
+        cancelIncomingNotificationIfIdle()
+    }
+
+    private fun clearMessageConfirmState() {
+        messageFinishFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        messageFinishFallbackRunnable = null
+        activeConfirmingMessageKey = null
+        ackedMessageKey = null
     }
 
     // =========================================================================
@@ -612,6 +793,7 @@ object HeSessionCoordinator {
                 },
                 onRemoteVideoTrack = { track ->
                     _uiState.update { it.copy(remoteVideoTrack = track) }
+                    syncRemoteVideoOverlay(fromForegroundTransition = false)
                 },
                 onControlStateChanged = { torch, facing ->
                     _uiState.update { it.copy(torchEnabled = torch, cameraFacing = facing) }
@@ -648,6 +830,8 @@ object HeSessionCoordinator {
         webRtcManager.stopCall()
         CallForegroundService.stop(appContext)
         HeConnectionService.demoteCallMedia()
+        cancelPendingVideoOverlayShow()
+        floatingVideoOverlay.dismiss()
 
         _uiState.update {
             it.copy(
