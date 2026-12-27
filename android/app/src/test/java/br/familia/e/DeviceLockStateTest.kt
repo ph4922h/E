@@ -134,8 +134,50 @@ class DeviceLockStateTest {
     }
 
     @Test
-    fun `telemetry lock fields stay disabled by default to protect deployed firestore rules`() {
-        assertFalse(HeProtocol.ENABLE_LOCK_STATE_TELEMETRY)
+    fun `telemetry lock fields are enabled by default after firestore rules deployment`() {
+        assertTrue(HeProtocol.ENABLE_LOCK_STATE_TELEMETRY)
+
+        val repo = RoomRepository()
+        val sentinel = "SERVER_TS"
+        val knownSnapshot = TelemetrySnapshot(
+            ownerUid = "uid-e",
+            batteryPercent = 90,
+            batteryCharging = false,
+            hasBatteryUpdate = true,
+            wifiName = "RedeCasa",
+            lat = -23.55,
+            lng = -46.63,
+            accuracyMeters = 10.0,
+            locationSharing = true,
+            hasLocationUpdate = true,
+            cameraSharing = false,
+            micSharing = false,
+            screenSharing = false,
+            deviceLocked = true,
+            screenOn = true,
+            hasLockStateUpdate = true,
+            lockStateUpdatedAtMs = 1700000000000L
+        )
+        // Call with default includeLockStateFields (= HeProtocol.ENABLE_LOCK_STATE_TELEMETRY)
+        val payload = repo.buildTelemetryPayload(
+            snapshot = knownSnapshot,
+            serverTimestampValue = sentinel
+        )
+        assertEquals(true, payload["deviceLocked"])
+        assertEquals(true, payload["screenOn"])
+        assertEquals(sentinel, payload["lockStateUpdatedAt"])
+        assertEquals(90, payload["batteryPercent"])
+        assertEquals("RedeCasa", payload["wifiName"])
+        assertEquals(sentinel, payload["updatedAt"])
+
+        // Unknown lock state must NOT emit lock fields or pretend device is unlocked
+        val unknownDefaultPayload = repo.buildTelemetryPayload(
+            snapshot = knownSnapshot.copy(deviceLocked = null, screenOn = null, hasLockStateUpdate = false),
+            serverTimestampValue = sentinel
+        )
+        assertFalse(unknownDefaultPayload.containsKey("deviceLocked"))
+        assertFalse(unknownDefaultPayload.containsKey("screenOn"))
+        assertFalse(unknownDefaultPayload.containsKey("lockStateUpdatedAt"))
     }
 
     @Test

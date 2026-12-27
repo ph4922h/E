@@ -13,8 +13,8 @@ android {
         applicationId = "br.familia.e"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.7"
+        versionCode = 9
+        versionName = "1.8"
 
         val turnUrl = (System.getenv("TURN_URL") ?: project.findProperty("TURN_URL")?.toString() ?: "")
             .replace("\"", "\\\"")

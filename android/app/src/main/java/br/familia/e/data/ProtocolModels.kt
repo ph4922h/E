@@ -30,12 +30,11 @@ object HeProtocol {
     const val CONTROL_LOCK_KEEPALIVE_INTERVAL_MS = 30_000L
 
     /**
-     * Mantido false até confirmar que as firestore.rules atualizadas (presentes no commit
-     * ba73e04 do repo H) foram efetivamente publicadas em burnished-thinker-n4flp
+     * Ativado após publicação das firestore.rules atualizadas em burnished-thinker-n4flp
      * (database ai-studio-hhe-2dc1da6b-5ef4-4862-aba7-8382c109d399).
-     * Enquanto false, preserva integralmente os 14 campos originais (evita PERMISSION_DENIED).
+     * Envia deviceLocked, screenOn e lockStateUpdatedAt junto com os 14 campos originais.
      */
-    const val ENABLE_LOCK_STATE_TELEMETRY = false
+    const val ENABLE_LOCK_STATE_TELEMETRY = true
 
     const val MIN_ROOM_CODE_LENGTH = 6
     const val MAX_ROOM_CODE_LENGTH = 32
