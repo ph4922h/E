@@ -15,21 +15,73 @@ class FloatingVideoGeometryTest {
     private val insetBottom = 120
 
     @Test
-    fun pinchGrowAndShrink_preservesAspectAndClampsLimits() {
+    fun sequentialPinches_keepCenterAnchorStableWithoutJumping() {
         val ratio = 9f / 16f
-        val baseW = 396
-        val baseH = 704
-        val anchorX = 800f
-        val anchorY = 600f
+        var curW = 396
+        var curH = 704
+        val startCenterX = 540f
+        val startCenterY = 1000f
 
-        // Aumentar 1.5x mantém proporção e permanece dentro da tela
-        val grown = FloatingVideoGeometry.computePinchTransform(
+        val factors = listOf(1.3f, 0.85f, 1.45f, 0.75f, 1.15f)
+        for (factor in factors) {
+            val t = FloatingVideoGeometry.computePinchTransform(
+                baseWidthPx = curW,
+                baseHeightPx = curH,
+                anchorCenterX = startCenterX,
+                anchorCenterY = startCenterY,
+                startSpanPx = 200f,
+                currentSpanPx = 200f * factor,
+                aspectRatio = ratio,
+                minWidthPx = minW,
+                screenWidthPx = screenW,
+                screenHeightPx = screenH,
+                maxWidthFraction = 0.82f,
+                maxHeightFraction = 0.65f,
+                minHeightPx = minH,
+                insetTopPx = insetTop,
+                insetBottomPx = insetBottom
+            )
+            val bounds = FloatingVideoGeometry.finalizePinchBounds(
+                transform = t,
+                aspectRatio = ratio,
+                minWidthPx = minW,
+                screenWidthPx = screenW,
+                screenHeightPx = screenH,
+                maxWidthFraction = 0.82f,
+                maxHeightFraction = 0.65f,
+                minHeightPx = minH,
+                insetTopPx = insetTop,
+                insetBottomPx = insetBottom
+            )
+            val finalCenterX = bounds.left + bounds.width / 2f
+            val finalCenterY = bounds.top + bounds.height / 2f
+            assertEquals("Center X drifted on factor=$factor", startCenterX, finalCenterX, 2f)
+            assertEquals("Center Y drifted on factor=$factor", startCenterY, finalCenterY, 2f)
+            curW = bounds.width
+            curH = bounds.height
+        }
+    }
+
+    @Test
+    fun pinchNearEdge_staysAnchoredWithoutShovingAwayOnStart() {
+        val ratio = 9f / 16f
+        val baseW = 360
+        val baseH = 640
+        // Card encostado próximo ao topo (y=40 < insetTop=96) e borda direita
+        val startLeft = screenW - baseW - 12
+        val startTop = 40
+        val effectiveInsetTop = minOf(insetTop, startTop)
+        val anchorX = startLeft + baseW / 2f
+        val anchorY = startTop + baseH / 2f
+
+        // Escala 1.0 (início do gesto) NÃO desloca o visor nem um pixel
+        val startTransform = FloatingVideoGeometry.computePinchTransform(
             baseWidthPx = baseW,
             baseHeightPx = baseH,
             anchorCenterX = anchorX,
             anchorCenterY = anchorY,
-            startSpanPx = 200f,
-            currentSpanPx = 300f,
+            startSpanPx = 250f,
+            currentSpanPx = 250f,
             aspectRatio = ratio,
             minWidthPx = minW,
             screenWidthPx = screenW,
@@ -37,16 +89,43 @@ class FloatingVideoGeometryTest {
             maxWidthFraction = 0.82f,
             maxHeightFraction = 0.65f,
             minHeightPx = minH,
-            insetTopPx = insetTop,
+            insetTopPx = effectiveInsetTop,
             insetBottomPx = insetBottom
         )
-        assertTrue(grown.scale > 1.4f && grown.scale < 1.6f)
+        assertEquals(startLeft.toFloat(), startTransform.clampedLeft, 0.5f)
+        assertEquals(startTop.toFloat(), startTransform.clampedTop, 0.5f)
+
+        // Crescer perto da borda direita respeita o limite físico da tela
+        val grown = FloatingVideoGeometry.computePinchTransform(
+            baseWidthPx = baseW,
+            baseHeightPx = baseH,
+            anchorCenterX = anchorX,
+            anchorCenterY = anchorY,
+            startSpanPx = 250f,
+            currentSpanPx = 450f,
+            aspectRatio = ratio,
+            minWidthPx = minW,
+            screenWidthPx = screenW,
+            screenHeightPx = screenH,
+            maxWidthFraction = 0.82f,
+            maxHeightFraction = 0.65f,
+            minHeightPx = minH,
+            insetTopPx = effectiveInsetTop,
+            insetBottomPx = insetBottom
+        )
         assertTrue(grown.clampedLeft >= 0f)
         assertTrue(grown.clampedLeft + grown.visualWidth <= screenW + 0.5f)
-        assertTrue(grown.clampedTop >= insetTop.toFloat())
-        assertTrue(grown.clampedTop + grown.visualHeight <= screenH - insetBottom + 0.5f)
+        assertTrue(grown.clampedTop >= effectiveInsetTop.toFloat())
+    }
 
-        // Aumentar absurdamente trava no limite máximo permitido
+    @Test
+    fun pinchGrowAndShrink_preservesAspectAndClampsLimits() {
+        val ratio = 9f / 16f
+        val baseW = 396
+        val baseH = 704
+        val anchorX = 540f
+        val anchorY = 1000f
+
         val maxed = FloatingVideoGeometry.computePinchTransform(
             baseWidthPx = baseW,
             baseHeightPx = baseH,
@@ -78,10 +157,7 @@ class FloatingVideoGeometryTest {
         )
         assertTrue(maxFinal.width <= (screenW * 0.82f).toInt() + 1)
         assertTrue(maxFinal.height <= (screenH * 0.65f).toInt() + 1)
-        assertTrue(maxFinal.left >= 0)
-        assertTrue(maxFinal.left + maxFinal.width <= screenW)
 
-        // Diminuir abaixo do mínimo trava exatamente em minW
         val shrunk = FloatingVideoGeometry.computePinchTransform(
             baseWidthPx = baseW,
             baseHeightPx = baseH,

@@ -77,8 +77,15 @@ class HeWebRtcManager(
     private var callVideoTrack: VideoTrack? = null
     private var callCameraCapturer: CameraVideoCapturer? = null
     private var callSurfaceHelper: SurfaceTextureHelper? = null
+    @Volatile
     private var callSessionActive = false
+    @Volatile
     private var callHasVideo = false
+    @Volatile
+    private var currentCallSessionId: Long = 0L
+
+    fun hasActiveVideoCall(): Boolean =
+        callSessionActive && callHasVideo && callPc != null
     private var currentCameraFacing = "back"
     private var torchEnabled = false
     private var lastSentLockState: DeviceLockSnapshot? = null
@@ -152,9 +159,17 @@ class HeWebRtcManager(
             return
         }
 
+        val sessionId = synchronized(this) {
+            currentCallSessionId += 1L
+            callSessionActive = false
+            callHasVideo = false
+            currentCallSessionId
+        }
         executor.execute {
+            if (currentCallSessionId != sessionId) return@execute
             try {
                 cleanupCallInternal()
+                if (currentCallSessionId != sessionId) return@execute
                 val factory = ensureFactory()
                 val isVideo = signal.type == HeProtocol.TYPE_VIDEO_CALL
                 val directions = WebRtcConfig.inspectOfferDirections(offerSdp)
@@ -173,21 +188,39 @@ class HeWebRtcManager(
                         override fun onSignalingChange(state: PeerConnection.SignalingState?) = Unit
 
                         override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                            if (currentCallSessionId != sessionId || !callSessionActive) return
                             val phase = mapRtcPhase(callPc?.connectionState(), state)
                             emitPhase(onPhaseChanged, phase)
                             if (phase == PeerConnPhase.FAILED) {
                                 mainHandler.post {
-                                    onFailed("Não foi possível conectar áudio/vídeo diretamente com H (verifique rede/TURN).")
+                                    if (currentCallSessionId == sessionId) {
+                                        onFailed("Não foi possível conectar áudio/vídeo diretamente com H (verifique rede/TURN).")
+                                    }
+                                }
+                            } else if (phase == PeerConnPhase.CLOSED) {
+                                mainHandler.post {
+                                    if (currentCallSessionId == sessionId) {
+                                        onFailed("Conexão de chamada encerrada por H.")
+                                    }
                                 }
                             }
                         }
 
                         override fun onConnectionChange(newState: PeerConnection.PeerConnectionState?) {
+                            if (currentCallSessionId != sessionId || !callSessionActive) return
                             val phase = mapRtcPhase(newState, callPc?.iceConnectionState())
                             emitPhase(onPhaseChanged, phase)
                             if (phase == PeerConnPhase.FAILED) {
                                 mainHandler.post {
-                                    onFailed("Falha na conexão P2P durante a chamada.")
+                                    if (currentCallSessionId == sessionId) {
+                                        onFailed("Falha na conexão P2P durante a chamada.")
+                                    }
+                                }
+                            } else if (phase == PeerConnPhase.CLOSED) {
+                                mainHandler.post {
+                                    if (currentCallSessionId == sessionId) {
+                                        onFailed("Conexão de chamada encerrada por H.")
+                                    }
                                 }
                             }
                         }
@@ -222,9 +255,14 @@ class HeWebRtcManager(
                         override fun onRenegotiationNeeded() = Unit
 
                         override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
+                            if (currentCallSessionId != sessionId || !callSessionActive || !callHasVideo) return
                             val track = receiver?.track()
                             if (track is VideoTrack) {
-                                mainHandler.post { onRemoteVideoTrack(track) }
+                                mainHandler.post {
+                                    if (currentCallSessionId == sessionId && callSessionActive && callHasVideo) {
+                                        onRemoteVideoTrack(track)
+                                    }
+                                }
                             }
                         }
                     }
@@ -241,7 +279,7 @@ class HeWebRtcManager(
                     override fun onSetSuccess() {
                         executor.execute {
                             try {
-                                if (!callSessionActive || callPc !== pc) return@execute
+                                if (currentCallSessionId != sessionId || !callSessionActive || callPc !== pc) return@execute
                                 // 2. Começa a escutar ICE candidates remotos e drena fila
                                 subscribeAndFlushCallCandidates(pc, roomCode, myUid)
 
@@ -291,6 +329,7 @@ class HeWebRtcManager(
                                     }
                                     pc.setLocalDescription(object : SimpleSdpObserver() {
                                         override fun onSetSuccess() {
+                                            if (currentCallSessionId != sessionId || !callSessionActive || callPc !== pc) return
                                             roomRepository.writeSignal(
                                                 roomCode = roomCode,
                                                 channel = HeProtocol.SIGNAL_CALL,
@@ -740,6 +779,11 @@ class HeWebRtcManager(
     }
 
     fun stopCall() {
+        synchronized(this) {
+            currentCallSessionId += 1L
+            callSessionActive = false
+            callHasVideo = false
+        }
         executor.execute { cleanupCallInternal() }
     }
 
