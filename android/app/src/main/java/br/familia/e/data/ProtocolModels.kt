@@ -29,17 +29,13 @@ object HeProtocol {
     const val LOCK_STATE_FRESH_WINDOW_MS = 2 * 60 * 1000L
     const val CONTROL_LOCK_KEEPALIVE_INTERVAL_MS = 30_000L
 
-    /**
-     * Ativado após publicação das firestore.rules atualizadas em burnished-thinker-n4flp
-     * (database ai-studio-hhe-2dc1da6b-5ef4-4862-aba7-8382c109d399).
-     * Envia deviceLocked, screenOn e lockStateUpdatedAt junto com os 14 campos originais.
-     */
     const val ENABLE_LOCK_STATE_TELEMETRY = true
 
     const val MIN_ROOM_CODE_LENGTH = 6
     const val MAX_ROOM_CODE_LENGTH = 32
     const val MAX_DISPLAY_NAME_LENGTH = 40
-    const val MAX_MESSAGE_LENGTH = 4922
+    /** Limite técnico seguro por documento/parte em bytes UTF-8 (muito abaixo de 1 MiB do Firestore). */
+    const val MESSAGE_CHUNK_MAX_BYTES = 180_000
     const val MAX_SDP_LENGTH = 16000
     const val MAX_CANDIDATE_LENGTH = 2048
     const val MAX_SDP_MID_LENGTH = 64
@@ -66,6 +62,8 @@ data class SignalDoc(
     val fromUid: String,
     val toUid: String,
     val messageText: String? = null,
+    val messageId: String? = null,
+    val chunkCount: Int? = null,
     val offerSdp: String? = null,
     val answerSdp: String? = null
 )

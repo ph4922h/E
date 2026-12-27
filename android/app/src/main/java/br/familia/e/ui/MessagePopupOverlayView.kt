@@ -16,12 +16,15 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.animation.LinearInterpolator
+import android.widget.ArrayAdapter
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
 import br.familia.e.R
+import br.familia.e.data.MessageChunkUtils
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.min
 
@@ -95,26 +98,57 @@ class MessagePopupOverlayView(
             clipToPadding = false
         }
 
-        val scrollView = MaxHeightScrollView(context, maxScrollHeight).apply {
-            isVerticalScrollBarEnabled = true
-            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
-            setBackgroundColor(Color.TRANSPARENT)
-        }
+        // Para mensagens gigantes (ex.: múltiplas partes / > 24.000 caracteres),
+        // usa ListView reciclável em segmentos para manter baixo uso de memória e rolagem fluida.
+        val textContainer: View = if (messageText.length > GIANT_MESSAGE_CHAR_THRESHOLD) {
+            val segments = MessageChunkUtils.splitIntoDisplaySegments(messageText, maxSegmentChars = 1200)
+            val listView = MaxHeightListView(context, maxScrollHeight).apply {
+                divider = null
+                dividerHeight = 0
+                isVerticalScrollBarEnabled = true
+                overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+                setBackgroundColor(Color.TRANSPARENT)
+                selector = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+                adapter = object : ArrayAdapter<String>(context, 0, segments) {
+                    override fun getView(position: Int, convertView: View?, parent: android.view.ViewGroup): View {
+                        val tv = (convertView as? TextView) ?: TextView(context).apply {
+                            setTextColor(Color.parseColor("#E8EAED"))
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                            setLineSpacing(dpF(4f), 1f)
+                            setBackgroundColor(Color.TRANSPARENT)
+                            setPadding(0, dp(2), 0, dp(2))
+                            gravity = Gravity.START
+                            textAlignment = View.TEXT_ALIGNMENT_VIEW_START
+                        }
+                        tv.text = getItem(position).orEmpty()
+                        return tv
+                    }
+                }
+            }
+            listView
+        } else {
+            val scrollView = MaxHeightScrollView(context, maxScrollHeight).apply {
+                isVerticalScrollBarEnabled = true
+                overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+                setBackgroundColor(Color.TRANSPARENT)
+            }
 
-        val messageView = TextView(context).apply {
-            text = messageText
-            setTextColor(Color.parseColor("#E8EAED"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            setLineSpacing(dpF(4f), 1f)
-            setBackgroundColor(Color.TRANSPARENT)
-            setPadding(0, dp(2), 0, dp(4))
-            gravity = Gravity.CENTER_HORIZONTAL
-            textAlignment = View.TEXT_ALIGNMENT_CENTER
+            val messageView = TextView(context).apply {
+                text = messageText
+                setTextColor(Color.parseColor("#E8EAED"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                setLineSpacing(dpF(4f), 1f)
+                setBackgroundColor(Color.TRANSPARENT)
+                setPadding(0, dp(2), 0, dp(4))
+                gravity = Gravity.CENTER_HORIZONTAL
+                textAlignment = View.TEXT_ALIGNMENT_CENTER
+            }
+            scrollView.addView(
+                messageView,
+                LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+            )
+            scrollView
         }
-        scrollView.addView(
-            messageView,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
-        )
 
         // Contêiner transparente do coração (sem ripple, sem selector, sem quadrado preto)
         val heartContainer = FrameLayout(context).apply {
@@ -147,7 +181,7 @@ class MessagePopupOverlayView(
         )
 
         cardView.addView(
-            scrollView,
+            textContainer,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -307,6 +341,25 @@ class MessagePopupOverlayView(
             parent?.requestDisallowInterceptTouchEvent(true)
             return super.onTouchEvent(ev)
         }
+    }
+
+    private class MaxHeightListView(
+        context: Context,
+        private val maxHeightPx: Int
+    ) : ListView(context) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val cappedSpec = MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
+            super.onMeasure(widthMeasureSpec, cappedSpec)
+        }
+
+        override fun onTouchEvent(ev: MotionEvent?): Boolean {
+            parent?.requestDisallowInterceptTouchEvent(true)
+            return super.onTouchEvent(ev)
+        }
+    }
+
+    companion object {
+        private const val GIANT_MESSAGE_CHAR_THRESHOLD = 24_000
     }
 
     private class HeartFireworkCanvasView(

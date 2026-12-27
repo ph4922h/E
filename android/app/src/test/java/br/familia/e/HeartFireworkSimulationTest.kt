@@ -1,6 +1,5 @@
 package br.familia.e
 
-import br.familia.e.data.HeProtocol
 import br.familia.e.ui.HeartFireworkSimulation
 import kotlin.random.Random
 import org.junit.Assert.assertEquals
@@ -102,14 +101,4 @@ class HeartFireworkSimulationTest {
         assertTrue(done.particles.none { it.visible })
     }
 
-    @Test
-    fun protocolMaxMessageLength_matchesHAndSupportsLongEmojiMessages() {
-        assertEquals(4922, HeProtocol.MAX_MESSAGE_LENGTH)
-        val longAscii = "a".repeat(HeProtocol.MAX_MESSAGE_LENGTH)
-        val emojis = "😀🔥❤️🎉".repeat(600)
-        val special = "Olá! @#$%&*()_+-=[]{}|;:',.<>?/\"\\ \n\t éãõç"
-        assertEquals(4922, longAscii.take(HeProtocol.MAX_MESSAGE_LENGTH).length)
-        assertTrue(emojis.length <= HeProtocol.MAX_MESSAGE_LENGTH)
-        assertEquals(special, special.take(HeProtocol.MAX_MESSAGE_LENGTH))
-    }
 }

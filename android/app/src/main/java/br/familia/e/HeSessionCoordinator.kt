@@ -30,6 +30,8 @@ import br.familia.e.telemetry.NetworkReconnectTracker
 import br.familia.e.telemetry.NetworkTransition
 import br.familia.e.telemetry.TelemetryReporter
 import br.familia.e.ui.FloatingConsentOverlay
+import br.familia.e.ui.FloatingVideoOverlay
+import br.familia.e.ui.FloatingVideoStateController
 import br.familia.e.ui.HeartFireworkSimulation
 import br.familia.e.webrtc.HeWebRtcManager
 import br.familia.e.webrtc.WebRtcConfig
@@ -83,9 +85,6 @@ object HeSessionCoordinator {
     private var appInForeground: Boolean = false
 
     @Volatile
-    private var isInPipMode: Boolean = false
-
-    @Volatile
     private var initialized = false
     private lateinit var appContext: Context
     private lateinit var store: DeviceStateStore
@@ -93,6 +92,8 @@ object HeSessionCoordinator {
     private lateinit var webRtcManager: HeWebRtcManager
     private lateinit var telemetryReporter: TelemetryReporter
     private lateinit var floatingOverlay: FloatingConsentOverlay
+    private lateinit var floatingVideoOverlay: FloatingVideoOverlay
+    private val videoOverlayState = FloatingVideoStateController()
 
     private const val REATTACH_DELAY_MS = 5_000L
     private const val NETWORK_REFRESH_THROTTLE_MS = 5_000L
@@ -115,6 +116,7 @@ object HeSessionCoordinator {
     private var activeConfirmingMessageKey: String? = null
     private var ackedMessageKey: String? = null
     private var messageFinishFallbackRunnable: Runnable? = null
+    private var activeLoadingMessageId: String? = null
 
     @Synchronized
     fun ensureInitialized(context: Context) {
@@ -131,6 +133,7 @@ object HeSessionCoordinator {
             }
         }
         floatingOverlay = FloatingConsentOverlay(appContext)
+        floatingVideoOverlay = FloatingVideoOverlay(appContext)
         ensureIncomingChannel()
         initialized = true
     }
@@ -142,28 +145,12 @@ object HeSessionCoordinator {
 
     fun isAppInForeground(): Boolean = appInForeground
 
-    fun isInPipMode(): Boolean = isInPipMode
-
-    fun setPipMode(inPipMode: Boolean) {
-        isInPipMode = inPipMode
-        if (!initialized) return
-        if (inPipMode) {
-            // No modo PiP apenas o vídeo remoto de H é exibido dentro da janela do sistema;
-            // mensagens pendentes usam o overlay unificado por cima.
-            val msg = _uiState.value.incomingMessage
-            val text = msg?.messageText
-            if (msg != null && !text.isNullOrBlank() && activeConfirmingMessageKey == null && canPresentFloatingOverlayNow()) {
-                showMessageInOverlay(msg, text)
-            }
-        }
-        // Ao sair do PiP (inclusive ao tocar no X do sistema), NÃO recriamos nenhum visor
-        // flutuante alternativo e NÃO interrompemos a chamada WebRTC.
-    }
-
     fun setAppForeground(inForeground: Boolean) {
         appInForeground = inForeground
+        videoOverlayState.onForegroundChanged(inForeground)
         if (!initialized) return
         if (inForeground) {
+            floatingVideoOverlay.dismiss()
             floatingOverlay.dismiss(onlyIfNotAnimating = true)
             if (!floatingOverlay.isAnimating()) {
                 _uiState.update { it.copy(messagePopupInOverlay = false) }
@@ -186,7 +173,27 @@ object HeSessionCoordinator {
                     }
                 }
             }
+            syncCustomVideoOverlay()
         }
+    }
+
+    private fun syncCustomVideoOverlay() {
+        if (!initialized) return
+        val track = _uiState.value.remoteVideoTrack
+        videoOverlayState.onRemoteVideoChanged(track != null)
+        if (track == null || !videoOverlayState.shouldShowOverlay() || !canPresentFloatingOverlayNow()) {
+            floatingVideoOverlay.dismiss()
+            return
+        }
+        floatingVideoOverlay.show(
+            videoTrack = track,
+            eglBaseContext = webRtcManager.getEglBaseContext(),
+            onUserClosed = {
+                // Regra obrigatória: fechar pelo duplo toque no X NÃO encerra o WebRTC
+                // e impede reabertura automática até o usuário entrar no E e sair novamente.
+                videoOverlayState.onUserDismissedWithDoubleTap()
+            }
+        )
     }
 
     private fun canPresentFloatingOverlayNow(): Boolean {
@@ -405,6 +412,8 @@ object HeSessionCoordinator {
         TelemetryWakeReceiver.cancelTaskRecoveryAlarm(appContext)
         telemetryReporter.stop()
         HeConnectionService.stop(appContext)
+        videoOverlayState.reset()
+        floatingVideoOverlay.dismiss()
         floatingOverlay.dismiss()
         clearMessageConfirmState()
         cancelIncomingNotification()
@@ -426,6 +435,8 @@ object HeSessionCoordinator {
         TelemetryWakeReceiver.cancelTaskRecoveryAlarm(appContext)
         telemetryReporter.stop()
         HeConnectionService.stop(appContext)
+        videoOverlayState.reset()
+        floatingVideoOverlay.dismiss()
         floatingOverlay.dismiss()
         clearMessageConfirmState()
         cancelIncomingNotification()
@@ -480,6 +491,8 @@ object HeSessionCoordinator {
             detachListeners()
             telemetryReporter.stop()
             HeConnectionService.stop(appContext)
+            videoOverlayState.reset()
+            floatingVideoOverlay.dismiss()
             floatingOverlay.dismiss()
             clearMessageConfirmState()
             cancelIncomingNotification()
@@ -510,33 +523,55 @@ object HeSessionCoordinator {
     // 2. Mensagens na tela (signals/message)
     // =========================================================================
 
-    fun messageKey(signal: SignalDoc): String =
-        "${signal.fromUid}|${signal.toUid}|${signal.messageText.orEmpty()}"
+    fun messageKey(signal: SignalDoc): String {
+        val id = signal.messageId
+        if (!id.isNullOrBlank()) {
+            return "id:$id"
+        }
+        val text = signal.messageText.orEmpty()
+        return "${signal.fromUid}|${signal.toUid}|${text.length}|${text.hashCode()}"
+    }
 
     private fun handleMessageSignal(signal: SignalDoc?, myUid: String) {
-        val text = signal?.messageText
-        val shouldShow = signal != null &&
+        val isRingingForMe = signal != null &&
             signal.type == HeProtocol.TYPE_SCREEN_MESSAGE &&
             signal.status == HeProtocol.SIGNAL_STATUS_RINGING &&
-            signal.toUid == myUid &&
-            !text.isNullOrBlank()
+            signal.toUid == myUid
 
-        if (shouldShow) {
+        val chunkCount = signal?.chunkCount
+        val messageId = signal?.messageId
+        val isChunked = isRingingForMe &&
+            chunkCount != null && chunkCount > 1 &&
+            !messageId.isNullOrBlank()
+
+        if (isChunked && signal != null && messageId != null && chunkCount != null) {
             val key = messageKey(signal)
-            // Evita reexibir ou cortar animação da mesma mensagem já confirmada
-            if (activeConfirmingMessageKey == key || ackedMessageKey == key) {
+            if (activeConfirmingMessageKey == key || ackedMessageKey == key || activeLoadingMessageId == messageId) {
                 return
             }
-            _uiState.update { it.copy(incomingMessage = signal) }
-            if (!appInForeground || isInPipMode) {
-                if (canPresentFloatingOverlayNow()) {
-                    showMessageInOverlay(signal, text)
-                } else {
-                    val sender = _uiState.value.hostName.ifBlank { "H" }
-                    postIncomingNotification("Mensagem de $sender", text.take(100))
+            val roomCode = activeRoomCode ?: return
+            activeLoadingMessageId = messageId
+            roomRepository.fetchMessageChunks(roomCode, messageId, chunkCount) { res ->
+                if (activeLoadingMessageId == messageId) {
+                    activeLoadingMessageId = null
+                }
+                res.onSuccess { assembledText ->
+                    if (assembledText.isBlank()) return@onSuccess
+                    val fullSignal = signal.copy(messageText = assembledText)
+                    presentIncomingMessage(fullSignal, assembledText)
+                }.onFailure { e ->
+                    Log.e(TAG, "Failed assembling chunked message $messageId: ${e.message}")
                 }
             }
+            return
+        }
+
+        val text = signal?.messageText
+        if (isRingingForMe && signal != null && !text.isNullOrBlank()) {
+            activeLoadingMessageId = null
+            presentIncomingMessage(signal, text)
         } else {
+            activeLoadingMessageId = null
             // Se há uma animação de explosão em curso, ignora o eco ENDED até os 3500 ms acabarem
             if (activeConfirmingMessageKey != null) {
                 return
@@ -550,6 +585,22 @@ object HeSessionCoordinator {
             }
             floatingOverlay.dismiss(onlyIfNotAnimating = true)
             cancelIncomingNotificationIfIdle()
+        }
+    }
+
+    private fun presentIncomingMessage(signal: SignalDoc, text: String) {
+        val key = messageKey(signal)
+        if (activeConfirmingMessageKey == key || ackedMessageKey == key) {
+            return
+        }
+        _uiState.update { it.copy(incomingMessage = signal) }
+        if (!appInForeground) {
+            if (canPresentFloatingOverlayNow()) {
+                showMessageInOverlay(signal, text)
+            } else {
+                val sender = _uiState.value.hostName.ifBlank { "H" }
+                postIncomingNotification("Mensagem de $sender", text.take(100))
+            }
         }
     }
 
@@ -591,11 +642,22 @@ object HeSessionCoordinator {
         mainHandler.postDelayed(fallback, HeartFireworkSimulation.TOTAL_DURATION_MS + 600L)
 
         val roomCode = activeRoomCode ?: return
+        val isChunked = signal.chunkCount != null && signal.chunkCount > 1 && !signal.messageId.isNullOrBlank()
+        val ackSignal = if (isChunked) {
+            // Não regrava texto gigante dentro do documento principal ao confirmar
+            signal.copy(status = HeProtocol.SIGNAL_STATUS_ENDED, messageText = null)
+        } else {
+            signal.copy(status = HeProtocol.SIGNAL_STATUS_ENDED)
+        }
         roomRepository.writeSignal(
             roomCode = roomCode,
             channel = HeProtocol.SIGNAL_MESSAGE,
-            signal = signal.copy(status = HeProtocol.SIGNAL_STATUS_ENDED)
-        )
+            signal = ackSignal
+        ) {
+            if (isChunked && !signal.messageId.isNullOrBlank()) {
+                roomRepository.deleteMessageChunks(roomCode, signal.messageId)
+            }
+        }
     }
 
     fun finishMessagePresentation(messageKey: String) {
@@ -622,6 +684,7 @@ object HeSessionCoordinator {
     }
 
     private fun clearMessageConfirmState() {
+        activeLoadingMessageId = null
         messageFinishFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
         messageFinishFallbackRunnable = null
         activeConfirmingMessageKey = null
@@ -772,6 +835,8 @@ object HeSessionCoordinator {
         webRtcManager.stopCall()
         CallForegroundService.stop(appContext)
         HeConnectionService.demoteCallMedia()
+        videoOverlayState.reset()
+        floatingVideoOverlay.dismiss()
 
         _uiState.update {
             it.copy(

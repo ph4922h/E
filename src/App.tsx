@@ -315,7 +315,7 @@ function AppContent() {
         status: 'ended',
         fromUid: msg.fromUid,
         toUid: msg.toUid,
-        messageText: msg.messageText.slice(0, 280),
+        messageText: msg.messageText,
         offerSdp: msg.offerSdp,
         answerSdp: msg.answerSdp,
         updatedAt: serverTimestamp(),

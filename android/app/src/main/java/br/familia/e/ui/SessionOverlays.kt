@@ -416,17 +416,14 @@ fun ManageConnectionDialog(
 }
 
 /**
- * Renderizador único do vídeo remoto recebido de H.
- * - Dentro do app E ([isInPipMode] = false): exibe o vídeo normalmente na tela inteira,
- *   sem mini visor fixo antigo, com acesso discreto às configurações.
- * - Em modo Picture-in-Picture nativo do Android ([isInPipMode] = true): exibe
- *   EXCLUSIVAMENTE o vídeo remoto de H ocupando 100% da janela do sistema.
+ * Renderizador do vídeo remoto recebido de H dentro do app E (quando em primeiro plano).
+ * Quando o app vai para segundo plano, o minivisor flutuante personalizado
+ * (FloatingVideoOverlay) assume a exibição — sem Picture-in-Picture nativo.
  */
 @Composable
 fun RemoteVideoView(
     videoTrack: VideoTrack,
     eglBaseContext: () -> EglBase.Context,
-    isInPipMode: Boolean,
     onManageClick: () -> Unit
 ) {
     val context = LocalContext.current
@@ -437,16 +434,6 @@ fun RemoteVideoView(
             setEnableHardwareScaler(true)
             setMirror(false)
         }
-    }
-
-    SideEffect {
-        renderer.setScalingType(
-            if (isInPipMode) {
-                RendererCommon.ScalingType.SCALE_ASPECT_FILL
-            } else {
-                RendererCommon.ScalingType.SCALE_ASPECT_FIT
-            }
-        )
     }
 
     DisposableEffect(videoTrack, renderer) {
@@ -471,27 +458,25 @@ fun RemoteVideoView(
             factory = { renderer },
             modifier = Modifier.fillMaxSize()
         )
-        if (!isInPipMode) {
-            Box(
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(12.dp),
+            contentAlignment = Alignment.TopEnd
+        ) {
+            IconButton(
+                onClick = onManageClick,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(12.dp),
-                contentAlignment = Alignment.TopEnd
+                    .size(48.dp)
+                    .background(HeColors.Card.copy(alpha = 0.55f), CircleShape)
             ) {
-                IconButton(
-                    onClick = onManageClick,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .background(HeColors.Card.copy(alpha = 0.55f), CircleShape)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Settings,
-                        contentDescription = "Configurações do vínculo",
-                        tint = HeColors.TextPrimary.copy(alpha = 0.85f),
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Rounded.Settings,
+                    contentDescription = "Configurações do vínculo",
+                    tint = HeColors.TextPrimary.copy(alpha = 0.85f),
+                    modifier = Modifier.size(20.dp)
+                )
             }
         }
     }

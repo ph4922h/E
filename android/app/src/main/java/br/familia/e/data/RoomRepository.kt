@@ -406,6 +406,8 @@ class RoomRepository {
                         fromUid = fromUid,
                         toUid = toUid,
                         messageText = snap.getString("messageText"),
+                        messageId = snap.getString("messageId"),
+                        chunkCount = snap.getLong("chunkCount")?.toInt(),
                         offerSdp = snap.getString("offerSdp"),
                         answerSdp = snap.getString("answerSdp")
                     )
@@ -419,8 +421,9 @@ class RoomRepository {
         signal: SignalDoc,
         onComplete: ((Result<Unit>) -> Unit)? = null
     ) {
-        val msg = signal.messageText?.trim()?.takeIf { it.isNotEmpty() }
-            ?.take(HeProtocol.MAX_MESSAGE_LENGTH)
+        // Sem truncamento artificial: mantém integralmente mensagens de qualquer tamanho
+        // que caibam no documento; mensagens maiores chegam fragmentadas via messageId + chunkCount.
+        val msg = signal.messageText?.takeIf { it.isNotBlank() }
         val offer = signal.offerSdp
         val answer = signal.answerSdp
 
@@ -447,6 +450,12 @@ class RoomRepository {
             "answerSdp" to answer,
             "updatedAt" to FieldValue.serverTimestamp()
         )
+        if (!signal.messageId.isNullOrBlank()) {
+            payload["messageId"] = signal.messageId
+        }
+        if (signal.chunkCount != null && signal.chunkCount > 0) {
+            payload["chunkCount"] = signal.chunkCount
+        }
 
         firestore()
             .collection("rooms").document(roomCode)
@@ -458,6 +467,61 @@ class RoomRepository {
             .addOnFailureListener { e ->
                 Log.e(TAG, "writeSignal($channel) failed: ${describeFirestoreError(e)}", e)
                 onComplete?.invoke(Result.failure(e))
+            }
+    }
+
+    fun fetchMessageChunks(
+        roomCode: String,
+        messageId: String,
+        expectedCount: Int,
+        onComplete: (Result<String>) -> Unit
+    ) {
+        if (expectedCount <= 0 || messageId.isBlank()) {
+            onComplete(Result.failure(IllegalArgumentException("Metadados de mensagem fragmentada inválidos.")))
+            return
+        }
+        firestore()
+            .collection("rooms").document(roomCode)
+            .collection("signals").document(HeProtocol.SIGNAL_MESSAGE)
+            .collection("chunks")
+            .whereEqualTo("messageId", messageId)
+            .get()
+            .addOnSuccessListener { snapshot ->
+                val map = HashMap<Int, String>(snapshot.size())
+                for (doc in snapshot.documents) {
+                    val idx = doc.getLong("index")?.toInt() ?: continue
+                    val part = doc.getString("text") ?: continue
+                    map[idx] = part
+                }
+                val assembled = MessageChunkUtils.reassembleChunks(map, expectedCount)
+                if (assembled != null) {
+                    onComplete(Result.success(assembled))
+                } else {
+                    Log.w(
+                        TAG,
+                        "fetchMessageChunks($messageId) incomplete: got ${map.size}/$expectedCount"
+                    )
+                    onComplete(Result.failure(IllegalStateException("Mensagem incompleta (${map.size}/$expectedCount partes).")))
+                }
+            }
+            .addOnFailureListener { e ->
+                Log.e(TAG, "fetchMessageChunks($messageId) failed: ${describeFirestoreError(e)}", e)
+                onComplete(Result.failure(e))
+            }
+    }
+
+    fun deleteMessageChunks(roomCode: String, messageId: String) {
+        if (messageId.isBlank()) return
+        firestore()
+            .collection("rooms").document(roomCode)
+            .collection("signals").document(HeProtocol.SIGNAL_MESSAGE)
+            .collection("chunks")
+            .whereEqualTo("messageId", messageId)
+            .get()
+            .addOnSuccessListener { snapshot ->
+                for (doc in snapshot.documents) {
+                    doc.reference.delete()
+                }
             }
     }
 
