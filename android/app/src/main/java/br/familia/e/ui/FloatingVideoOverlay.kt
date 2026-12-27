@@ -16,11 +16,11 @@ import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import android.util.TypedValue
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.TextureView
 import android.view.View
-import android.view.View.MeasureSpec
 import android.view.ViewConfiguration
 import android.view.ViewOutlineProvider
 import android.view.WindowInsets
@@ -44,25 +44,25 @@ import kotlin.math.roundToInt
 /**
  * Minivisor flutuante personalizado do projeto E (substitui completamente o PiP nativo).
  *
- * Destaques desta implementação:
- * - TextureView + EglRenderer: recorte real com cantos arredondados via ViewOutlineProvider/clipToOutline.
- * - Pinça fluida na GPU sem saltos de posição e sem fundo preto:
- *   a expansão/retração do host transparente sincroniza scale/translation de forma atômica
- *   dentro do OnLayoutChangeListener (no exato frame em que o WindowManager aplica o novo tamanho),
- *   eliminando qualquer salto de origem (duplo deslocamento ou salto para a borda oposta).
- * - Controles (blur leve, botão branco de expandir e símbolo X branco sem círculo/fundo)
- *   ocultos inicialmente; aparecem juntos no toque simples e somem suavemente após 2 segundos.
- * - Token de geração impede que callbacks/show() atrasados de uma sessão antiga recriem o visor.
+ * Arquitetura (opção 1 — zero salto de composição no SurfaceFlinger):
+ * - Mantém uma ÚNICA janela compacta TYPE_APPLICATION_OVERLAY do início ao fim.
+ * - NUNCA expande a janela para tela cheia, NUNCA alterna params.x entre 0 e cardLeft,
+ *   e NUNCA usa translationX/translationY ou scaleX/scaleY para compensar janela.
+ * - Tanto a pinça (2 dedos) quanto o arraste (1 dedo) gravam apenas os bounds desejados
+ *   e consolidam no máximo 1 atualização de WindowManager.updateViewLayout por VSYNC
+ *   via Choreographer.
+ * - Usa TextureView + EglRenderer (sem SurfaceView) com clipToOutline real para manter
+ *   cantos arredondados verdadeiros e vídeo visível sem fundo preto durante o redimensionamento.
  */
 class FloatingVideoOverlay(private val appContext: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val choreographer = Choreographer.getInstance()
     private val windowManager =
         appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
     private val overlayGeneration = AtomicLong(0L)
 
     private var rootHost: FrameLayout? = null
-    private var cardView: FrameLayout? = null
     private var videoView: RoundedTextureVideoView? = null
     private var blurScrimView: View? = null
     private var borderView: View? = null
@@ -72,44 +72,46 @@ class FloatingVideoOverlay(private val appContext: Context) {
     private var activeSessionId: Long = 0L
     private var windowParams: WindowManager.LayoutParams? = null
     private var currentOnUserClosed: ((Long) -> Unit)? = null
-    private var layoutChangeListener: View.OnLayoutChangeListener? = null
 
     private var aspectRatio: Float = 9f / 16f // largura / altura
     private var pendingAspectRatio: Float? = null
     private var desiredWidthPx: Int = 0
-    private var cardLeftPx: Int = 0
-    private var cardTopPx: Int = 0
-    private var cardWidthPx: Int = 0
-    private var cardHeightPx: Int = 0
-    private var cardScreenLeftPx: Int = 0
-    private var cardScreenTopPx: Int = 0
+
+    // Estado coerente da janela compacta (única fonte de verdade)
+    private var committedLeftPx: Int = 0
+    private var committedTopPx: Int = 0
+    private var committedWidthPx: Int = 0
+    private var committedHeightPx: Int = 0
+    private var compactScreenLeftPx: Int = 0
+    private var compactScreenTopPx: Int = 0
     private var compactOriginOffsetX: Int = 0
     private var compactOriginOffsetY: Int = 0
-    private var fullscreenOriginX: Int = 0
-    private var fullscreenOriginY: Int = 0
     private var positionInitialized = false
-    private var firstFrameRendered = false
 
-    private var controlsVisible = false
-    private var closeArmed = false
+    // Coalescência de atualizações via Choreographer (máximo 1 updateViewLayout por VSYNC)
+    private var pendingBounds: FloatingVideoGeometry.Bounds? = null
+    private var frameUpdateScheduled = false
 
-    // Estado atômico de transição de janela durante pinça
+    // Estado de gesto de pinça
     private var isPinchActive = false
-    private var isWindowFullscreen = false
-    private var pendingPinchExpand = false
-    private var pendingCompactCommit: FloatingVideoGeometry.Bounds? = null
     private var pinchBaseW = 0
-    private var pinchBaseH = 0
     private var pinchAnchorCenterX = 0f
     private var pinchAnchorCenterY = 0f
     private var pinchStartSpan = 0f
     private var pinchEffectiveInsetTop = 0
     private var pinchEffectiveInsetBottom = 0
     private var pinchScreenMetrics: ScreenMetrics? = null
-    private var lastPinchTransform: FloatingVideoGeometry.ScaleTransform? = null
+
+    private var controlsVisible = false
+    private var closeArmed = false
 
     private val hideControlsRunnable = Runnable { setControlsVisible(false) }
     private val disarmCloseRunnable = Runnable { closeArmed = false }
+
+    private val frameCallback = Choreographer.FrameCallback {
+        frameUpdateScheduled = false
+        commitPendingBounds()
+    }
 
     private data class ScreenMetrics(
         val widthPx: Int,
@@ -172,11 +174,9 @@ class FloatingVideoOverlay(private val appContext: Context) {
                 minHeightPx = dp(MIN_HEIGHT_DP)
             )
             desiredWidthPx = initW
-            cardWidthPx = initW
-            cardHeightPx = initH
 
-            val rawLeft = if (positionInitialized) cardLeftPx else screen.widthPx - initW - dp(14)
-            val rawTop = if (positionInitialized) cardTopPx else screen.insetTopPx + dp(20)
+            val rawLeft = if (positionInitialized) committedLeftPx else screen.widthPx - initW - dp(14)
+            val rawTop = if (positionInitialized) committedTopPx else screen.insetTopPx + dp(20)
             val (initLeft, initTop) = FloatingVideoGeometry.clampPosition(
                 left = rawLeft,
                 top = rawTop,
@@ -187,12 +187,13 @@ class FloatingVideoOverlay(private val appContext: Context) {
                 insetTopPx = screen.insetTopPx,
                 insetBottomPx = screen.insetBottomPx
             )
-            cardLeftPx = initLeft
-            cardTopPx = initTop
-            cardScreenLeftPx = initLeft
-            cardScreenTopPx = initTop
+            committedLeftPx = initLeft
+            committedTopPx = initTop
+            committedWidthPx = initW
+            committedHeightPx = initH
+            compactScreenLeftPx = initLeft
+            compactScreenTopPx = initTop
             positionInitialized = true
-            firstFrameRendered = false
 
             val params = WindowManager.LayoutParams(
                 initW,
@@ -221,8 +222,7 @@ class FloatingVideoOverlay(private val appContext: Context) {
                 onFirstFrame = {
                     mainHandler.post {
                         if (overlayGeneration.get() != gen) return@post
-                        firstFrameRendered = true
-                        cardView?.setBackgroundColor(Color.TRANSPARENT)
+                        rootHost?.setBackgroundColor(Color.TRANSPARENT)
                     }
                 },
                 onResolutionChanged = { rotW, rotH ->
@@ -258,7 +258,7 @@ class FloatingVideoOverlay(private val appContext: Context) {
                 isFocusable = false
             }
 
-            // Botão branco de expandir (oculto inicialmente, aparece com o X e o blur por 2 s)
+            // Botão branco de expandir (oculto inicialmente; aparece com o X e o blur por 2 s)
             val expandBtn = ImageView(appContext).apply {
                 setImageResource(R.drawable.ic_expand_fullscreen)
                 scaleType = ImageView.ScaleType.CENTER_INSIDE
@@ -295,7 +295,8 @@ class FloatingVideoOverlay(private val appContext: Context) {
                 }
             }
 
-            val card = FrameLayout(appContext).apply {
+            // Única view raiz compacta: recorte real via clipToOutline + TextureView
+            val host = FrameLayout(appContext).apply {
                 setBackgroundColor(Color.rgb(16, 18, 22))
                 outlineProvider = roundOutlineProvider
                 clipToOutline = true
@@ -303,32 +304,32 @@ class FloatingVideoOverlay(private val appContext: Context) {
                 contentDescription = "Vídeo da chamada de H"
             }
 
-            card.addView(
+            host.addView(
                 textureVideo,
                 FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.MATCH_PARENT
                 )
             )
-            card.addView(
+            host.addView(
                 scrim,
                 FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.MATCH_PARENT
                 )
             )
-            card.addView(
+            host.addView(
                 border,
                 FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.MATCH_PARENT
                 )
             )
-            card.addView(
+            host.addView(
                 expandBtn,
                 FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER)
             )
-            card.addView(
+            host.addView(
                 closeBtn,
                 FrameLayout.LayoutParams(dp(36), dp(36), Gravity.TOP or Gravity.END).apply {
                     topMargin = dp(2)
@@ -336,28 +337,11 @@ class FloatingVideoOverlay(private val appContext: Context) {
                 }
             )
 
-            val host = FrameLayout(appContext).apply {
-                setBackgroundColor(Color.TRANSPARENT)
-                clipChildren = false
-                clipToPadding = false
-            }
-            host.addView(
-                card,
-                FrameLayout.LayoutParams(initW, initH, Gravity.TOP or Gravity.START)
-            )
-
-            val layoutListener = View.OnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
-                onHostLayoutChanged(host, card, right - left, bottom - top)
-            }
-            host.addOnLayoutChangeListener(layoutListener)
-            layoutChangeListener = layoutListener
-
-            attachTouchController(host, card)
+            attachTouchController(host)
 
             try {
                 windowManager.addView(host, params)
                 rootHost = host
-                cardView = card
                 videoView = textureVideo
                 blurScrimView = scrim
                 borderView = border
@@ -368,11 +352,11 @@ class FloatingVideoOverlay(private val appContext: Context) {
                 windowParams = params
                 controlsVisible = false
                 closeArmed = false
+                cancelPendingFrameUpdate()
                 resetPinchState()
                 runCatching { videoTrack.addSink(textureVideo) }
             } catch (e: Exception) {
                 Log.w(TAG, "Failed adding floating video overlay: ${e.message}")
-                host.removeOnLayoutChangeListener(layoutListener)
                 runCatching { videoTrack.removeSink(textureVideo) }
                 runCatching { textureVideo.releaseResources() }
                 clearReferences()
@@ -392,119 +376,95 @@ class FloatingVideoOverlay(private val appContext: Context) {
         }
     }
 
+    private fun scheduleBoundsUpdate(screenBounds: FloatingVideoGeometry.Bounds) {
+        pendingBounds = screenBounds
+        if (!frameUpdateScheduled) {
+            frameUpdateScheduled = true
+            choreographer.postFrameCallback(frameCallback)
+        }
+    }
+
+    private fun cancelPendingFrameUpdate() {
+        if (frameUpdateScheduled) {
+            choreographer.removeFrameCallback(frameCallback)
+            frameUpdateScheduled = false
+        }
+        pendingBounds = null
+    }
+
     /**
-     * Sincroniza transformações de GPU com o exato frame de layout do WindowManager.
-     * Isso evita o duplo deslocamento ao expandir para tela cheia e o salto para o lado oposto
-     * ao retornar para o tamanho compacto.
+     * Única função que aplica posição e tamanho na janela compacta do WindowManager,
+     * executada no máximo 1 vez por VSYNC via Choreographer.
      */
-    private fun onHostLayoutChanged(host: FrameLayout, card: FrameLayout, newW: Int, newH: Int) {
-        val screen = pinchScreenMetrics
-        if (pendingPinchExpand && screen != null &&
-            abs(newW - screen.widthPx) <= 2 && abs(newH - screen.heightPx) <= 2
-        ) {
-            pendingPinchExpand = false
-            isWindowFullscreen = true
-            val fsLoc = IntArray(2)
-            host.getLocationOnScreen(fsLoc)
-            fullscreenOriginX = fsLoc[0]
-            fullscreenOriginY = fsLoc[1]
-            applyCurrentPinchTransform(card)
-            return
-        }
+    private fun commitPendingBounds() {
+        val target = pendingBounds ?: return
+        pendingBounds = null
+        val host = rootHost ?: return
+        val params = windowParams ?: return
 
-        val commit = pendingCompactCommit
-        if (commit != null && abs(newW - commit.width) <= 2 && abs(newH - commit.height) <= 2) {
-            pendingCompactCommit = null
-            isWindowFullscreen = false
-            commitCompactCardGeometry(card, commit)
-        }
-    }
+        val paramLeft = target.left - compactOriginOffsetX
+        val paramTop = target.top - compactOriginOffsetY
+        val posChanged = paramLeft != committedLeftPx || paramTop != committedTopPx
+        val sizeChanged = target.width != committedWidthPx || target.height != committedHeightPx
+        if (!posChanged && !sizeChanged) return
 
-    private fun applyCurrentPinchTransform(card: FrameLayout) {
-        val t = lastPinchTransform
-        if (t != null) {
-            card.scaleX = t.scale
-            card.scaleY = t.scale
-            card.translationX = t.translationX - fullscreenOriginX
-            card.translationY = t.translationY - fullscreenOriginY
-        } else {
-            card.scaleX = 1f
-            card.scaleY = 1f
-            card.translationX = (cardScreenLeftPx - fullscreenOriginX).toFloat()
-            card.translationY = (cardScreenTopPx - fullscreenOriginY).toFloat()
-        }
-    }
+        committedLeftPx = paramLeft
+        committedTopPx = paramTop
+        compactScreenLeftPx = target.left
+        compactScreenTopPx = target.top
+        committedWidthPx = target.width
+        committedHeightPx = target.height
+        desiredWidthPx = target.width
 
-    private fun commitCompactCardGeometry(card: FrameLayout, bounds: FloatingVideoGeometry.Bounds) {
-        card.scaleX = 1f
-        card.scaleY = 1f
-        card.translationX = 0f
-        card.translationY = 0f
-        val cardLp = (card.layoutParams as? FrameLayout.LayoutParams)
-            ?: FrameLayout.LayoutParams(bounds.width, bounds.height, Gravity.TOP or Gravity.START)
-        cardLp.width = bounds.width
-        cardLp.height = bounds.height
-        card.layoutParams = cardLp
-        // Mede e posiciona no mesmo frame VSYNC para evitar quadro atrasado ou piscada
-        card.measure(
-            MeasureSpec.makeMeasureSpec(bounds.width, MeasureSpec.EXACTLY),
-            MeasureSpec.makeMeasureSpec(bounds.height, MeasureSpec.EXACTLY)
-        )
-        card.layout(0, 0, bounds.width, bounds.height)
-        card.invalidateOutline()
-        videoView?.invalidateOutline()
-        videoView?.updateLayoutAspectRatio(bounds.width, bounds.height)
+        params.x = paramLeft
+        params.y = paramTop
+        params.width = target.width
+        params.height = target.height
+        runCatching { windowManager.updateViewLayout(host, params) }
 
-        val pending = pendingAspectRatio
-        if (pending != null) {
-            pendingAspectRatio = null
-            applyAspectRatioNow(pending)
+        if (sizeChanged) {
+            host.invalidateOutline()
+            videoView?.invalidateOutline()
         }
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun attachTouchController(host: FrameLayout, card: FrameLayout) {
+    private fun attachTouchController(host: FrameLayout) {
         val touchSlop = ViewConfiguration.get(appContext).scaledTouchSlop
         val minSpanPx = dpF(16f)
 
-        var dragStartLeft = 0
-        var dragStartTop = 0
+        var dragStartScreenLeft = 0
+        var dragStartScreenTop = 0
         var dragStartRawX = 0f
         var dragStartRawY = 0f
-        var lastCommittedX = Int.MIN_VALUE
-        var lastCommittedY = Int.MIN_VALUE
         var dragging = false
         var multiTouchOccurred = false
 
-        fun syncCardScreenOrigin(params: WindowManager.LayoutParams) {
+        fun syncWindowOrigin(params: WindowManager.LayoutParams) {
             val loc = IntArray(2)
             host.getLocationOnScreen(loc)
-            if (!isWindowFullscreen && !pendingPinchExpand && pendingCompactCommit == null) {
-                cardScreenLeftPx = loc[0]
-                cardScreenTopPx = loc[1]
-                compactOriginOffsetX = loc[0] - params.x
-                compactOriginOffsetY = loc[1] - params.y
-            }
+            compactScreenLeftPx = loc[0]
+            compactScreenTopPx = loc[1]
+            compactOriginOffsetX = loc[0] - params.x
+            compactOriginOffsetY = loc[1] - params.y
         }
 
-        fun beginPinch(event: MotionEvent) {
-            if (isPinchActive || pendingCompactCommit != null) return
-            val params = windowParams ?: return
-            syncCardScreenOrigin(params)
+        fun beginPinch(event: MotionEvent, params: WindowManager.LayoutParams) {
+            if (isPinchActive) return
+            syncWindowOrigin(params)
             val screen = readScreenMetrics()
 
             isPinchActive = true
             multiTouchOccurred = true
             dragging = false
             pinchScreenMetrics = screen
-            pinchBaseW = cardWidthPx
-            pinchBaseH = cardHeightPx
-            // Âncora fixa no centro real na tela: somente o tamanho muda durante o gesto
-            pinchAnchorCenterX = cardScreenLeftPx + cardWidthPx / 2f
-            pinchAnchorCenterY = cardScreenTopPx + cardHeightPx / 2f
-            // Evita empurrar o visor para dentro se ele já estiver próximo a uma borda/barra
-            pinchEffectiveInsetTop = minOf(screen.insetTopPx, cardScreenTopPx.coerceAtLeast(0))
-            val distBottom = (screen.heightPx - (cardScreenTopPx + cardHeightPx)).coerceAtLeast(0)
+            pinchBaseW = committedWidthPx
+            // Âncora fixa no centro físico atual: somente o tamanho muda durante o gesto
+            pinchAnchorCenterX = compactScreenLeftPx + committedWidthPx / 2f
+            pinchAnchorCenterY = compactScreenTopPx + committedHeightPx / 2f
+            // Evita empurrar o visor para dentro caso já esteja próximo a uma borda/barra
+            pinchEffectiveInsetTop = minOf(screen.insetTopPx, compactScreenTopPx.coerceAtLeast(0))
+            val distBottom = (screen.heightPx - (compactScreenTopPx + committedHeightPx)).coerceAtLeast(0)
             pinchEffectiveInsetBottom = minOf(screen.insetBottomPx, distBottom)
             pinchStartSpan = if (event.pointerCount >= 2) {
                 FloatingVideoGeometry.fingerSpan(
@@ -513,30 +473,9 @@ class FloatingVideoOverlay(private val appContext: Context) {
             } else {
                 0f
             }
-            lastPinchTransform = null
 
-            // Oculta controles imediatamente para não distorcer os ícones durante a pinça
+            // Oculta controles imediatamente para não comprimir ou deslocar ícones durante a pinça
             hideControlsImmediately()
-
-            if (!isWindowFullscreen && !pendingPinchExpand) {
-                if (abs(host.width - screen.widthPx) <= 2 && abs(host.height - screen.heightPx) <= 2) {
-                    isWindowFullscreen = true
-                    val fsLoc = IntArray(2)
-                    host.getLocationOnScreen(fsLoc)
-                    fullscreenOriginX = fsLoc[0]
-                    fullscreenOriginY = fsLoc[1]
-                    applyCurrentPinchTransform(card)
-                } else {
-                    // NÃO altera card.translationX/Y aqui: espera o OnLayoutChangeListener
-                    // aplicar a transformação no exato frame em que o WMS expande a janela.
-                    pendingPinchExpand = true
-                    params.width = screen.widthPx
-                    params.height = screen.heightPx
-                    params.x = 0
-                    params.y = 0
-                    runCatching { windowManager.updateViewLayout(host, params) }
-                }
-            }
         }
 
         fun updatePinch(event: MotionEvent) {
@@ -551,9 +490,8 @@ class FloatingVideoOverlay(private val appContext: Context) {
                 return
             }
 
-            val transform = FloatingVideoGeometry.computePinchTransform(
+            val nextBounds = FloatingVideoGeometry.computeCompactPinchBounds(
                 baseWidthPx = pinchBaseW,
-                baseHeightPx = pinchBaseH,
                 anchorCenterX = pinchAnchorCenterX,
                 anchorCenterY = pinchAnchorCenterY,
                 startSpanPx = pinchStartSpan,
@@ -568,92 +506,20 @@ class FloatingVideoOverlay(private val appContext: Context) {
                 insetTopPx = pinchEffectiveInsetTop,
                 insetBottomPx = pinchEffectiveInsetBottom
             )
-            lastPinchTransform = transform
-
-            if (isWindowFullscreen) {
-                applyCurrentPinchTransform(card)
-            }
+            scheduleBoundsUpdate(nextBounds)
         }
 
         fun finishPinch() {
             if (!isPinchActive) return
-            val params = windowParams ?: return
-            val screen = pinchScreenMetrics ?: readScreenMetrics()
-            val transform = lastPinchTransform
-
-            // Caso raro: usuário soltou os dedos antes mesmo de o WMS expandir a janela
-            if (pendingPinchExpand && !isWindowFullscreen) {
-                pendingPinchExpand = false
-                isPinchActive = false
-                lastPinchTransform = null
-                pinchScreenMetrics = null
-                pinchStartSpan = 0f
-                params.width = cardWidthPx
-                params.height = cardHeightPx
-                params.x = cardLeftPx
-                params.y = cardTopPx
-                runCatching { windowManager.updateViewLayout(host, params) }
-                val pending = pendingAspectRatio
-                if (pending != null) {
-                    pendingAspectRatio = null
-                    applyAspectRatioNow(pending)
-                }
-                return
-            }
-
-            val bounds = if (transform != null) {
-                FloatingVideoGeometry.finalizePinchBounds(
-                    transform = transform,
-                    aspectRatio = aspectRatio,
-                    minWidthPx = dp(MIN_WIDTH_DP),
-                    screenWidthPx = screen.widthPx,
-                    screenHeightPx = screen.heightPx,
-                    maxWidthFraction = MAX_WIDTH_FRACTION,
-                    maxHeightFraction = MAX_HEIGHT_FRACTION,
-                    minHeightPx = dp(MIN_HEIGHT_DP),
-                    insetTopPx = pinchEffectiveInsetTop,
-                    insetBottomPx = pinchEffectiveInsetBottom
-                )
-            } else {
-                FloatingVideoGeometry.Bounds(
-                    left = cardScreenLeftPx,
-                    top = cardScreenTopPx,
-                    width = cardWidthPx,
-                    height = cardHeightPx
-                )
-            }
-
             isPinchActive = false
             pinchStartSpan = 0f
             pinchScreenMetrics = null
 
-            cardScreenLeftPx = bounds.left
-            cardScreenTopPx = bounds.top
-            cardLeftPx = bounds.left - compactOriginOffsetX
-            cardTopPx = bounds.top - compactOriginOffsetY
-            cardWidthPx = bounds.width
-            cardHeightPx = bounds.height
-            desiredWidthPx = bounds.width
-            lastCommittedX = cardLeftPx
-            lastCommittedY = cardTopPx
-
-            params.width = bounds.width
-            params.height = bounds.height
-            params.x = cardLeftPx
-            params.y = cardTopPx
-
-            if (abs(host.width - bounds.width) <= 2 && abs(host.height - bounds.height) <= 2) {
-                isWindowFullscreen = false
-                pendingCompactCommit = null
-                lastPinchTransform = null
-                commitCompactCardGeometry(card, bounds)
-                runCatching { windowManager.updateViewLayout(host, params) }
-            } else {
-                // NÃO zera scale/translation aqui: mantém a imagem exatamente no lugar
-                // até o OnLayoutChangeListener aplicar o retorno no mesmo frame do WMS.
-                pendingCompactCommit = bounds
-                lastPinchTransform = null
-                runCatching { windowManager.updateViewLayout(host, params) }
+            val pending = pendingAspectRatio
+            if (pending != null) {
+                pendingAspectRatio = null
+                // Aplica eventual mudança de orientação do vídeo remoto somente após a pinça
+                applyAspectRatioNow(pending)
             }
         }
 
@@ -662,16 +528,11 @@ class FloatingVideoOverlay(private val appContext: Context) {
 
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    if (pendingCompactCommit != null || pendingPinchExpand) {
-                        return@setOnTouchListener true
-                    }
-                    syncCardScreenOrigin(params)
-                    dragStartLeft = cardLeftPx
-                    dragStartTop = cardTopPx
+                    syncWindowOrigin(params)
+                    dragStartScreenLeft = compactScreenLeftPx
+                    dragStartScreenTop = compactScreenTopPx
                     dragStartRawX = event.rawX
                     dragStartRawY = event.rawY
-                    lastCommittedX = cardLeftPx
-                    lastCommittedY = cardTopPx
                     dragging = false
                     multiTouchOccurred = false
                     true
@@ -679,7 +540,7 @@ class FloatingVideoOverlay(private val appContext: Context) {
 
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     if (event.pointerCount >= 2) {
-                        beginPinch(event)
+                        beginPinch(event, params)
                     }
                     true
                 }
@@ -689,9 +550,7 @@ class FloatingVideoOverlay(private val appContext: Context) {
                         updatePinch(event)
                         return@setOnTouchListener true
                     }
-                    if (multiTouchOccurred || event.pointerCount > 1 ||
-                        pendingCompactCommit != null || pendingPinchExpand
-                    ) {
+                    if (multiTouchOccurred || event.pointerCount > 1) {
                         return@setOnTouchListener true
                     }
                     val dx = (event.rawX - dragStartRawX).roundToInt()
@@ -701,25 +560,24 @@ class FloatingVideoOverlay(private val appContext: Context) {
                     }
                     if (dragging) {
                         val screen = readScreenMetrics()
-                        val minParamLeft = -compactOriginOffsetX
-                        val maxParamLeft = (screen.widthPx - cardWidthPx - compactOriginOffsetX)
-                            .coerceAtLeast(minParamLeft)
-                        val minParamTop = (screen.insetTopPx - compactOriginOffsetY)
-                        val maxParamTop = (screen.heightPx - cardHeightPx - screen.insetBottomPx - compactOriginOffsetY)
-                            .coerceAtLeast(minParamTop)
-                        val nextLeft = (dragStartLeft + dx).coerceIn(minParamLeft, maxParamLeft)
-                        val nextTop = (dragStartTop + dy).coerceIn(minParamTop, maxParamTop)
-                        if (nextLeft != lastCommittedX || nextTop != lastCommittedY) {
-                            cardLeftPx = nextLeft
-                            cardTopPx = nextTop
-                            cardScreenLeftPx = nextLeft + compactOriginOffsetX
-                            cardScreenTopPx = nextTop + compactOriginOffsetY
-                            lastCommittedX = nextLeft
-                            lastCommittedY = nextTop
-                            params.x = nextLeft
-                            params.y = nextTop
-                            runCatching { windowManager.updateViewLayout(host, params) }
-                        }
+                        val (nextLeft, nextTop) = FloatingVideoGeometry.clampPosition(
+                            left = dragStartScreenLeft + dx,
+                            top = dragStartScreenTop + dy,
+                            width = committedWidthPx,
+                            height = committedHeightPx,
+                            screenWidthPx = screen.widthPx,
+                            screenHeightPx = screen.heightPx,
+                            insetTopPx = screen.insetTopPx,
+                            insetBottomPx = screen.insetBottomPx
+                        )
+                        scheduleBoundsUpdate(
+                            FloatingVideoGeometry.Bounds(
+                                left = nextLeft,
+                                top = nextTop,
+                                width = committedWidthPx,
+                                height = committedHeightPx
+                            )
+                        )
                     }
                     true
                 }
@@ -734,7 +592,7 @@ class FloatingVideoOverlay(private val appContext: Context) {
                 MotionEvent.ACTION_UP -> {
                     if (isPinchActive) {
                         finishPinch()
-                    } else if (!dragging && !multiTouchOccurred && pendingCompactCommit == null) {
+                    } else if (!dragging && !multiTouchOccurred) {
                         triggerControlsOverlay()
                     }
                     dragging = false
@@ -856,13 +714,10 @@ class FloatingVideoOverlay(private val appContext: Context) {
     private fun dismissInternal() {
         mainHandler.removeCallbacks(hideControlsRunnable)
         mainHandler.removeCallbacks(disarmCloseRunnable)
+        cancelPendingFrameUpdate()
         val host = rootHost
         val video = videoView
         val track = attachedTrack
-        val listener = layoutChangeListener
-        if (host != null && listener != null) {
-            host.removeOnLayoutChangeListener(listener)
-        }
         blurScrimView?.animate()?.cancel()
         expandButton?.animate()?.cancel()
         closeButton?.animate()?.cancel()
@@ -885,17 +740,12 @@ class FloatingVideoOverlay(private val appContext: Context) {
 
     private fun resetPinchState() {
         isPinchActive = false
-        isWindowFullscreen = false
-        pendingPinchExpand = false
-        pendingCompactCommit = null
         pinchStartSpan = 0f
         pinchScreenMetrics = null
-        lastPinchTransform = null
     }
 
     private fun clearReferences() {
         rootHost = null
-        cardView = null
         videoView = null
         blurScrimView = null
         borderView = null
@@ -904,11 +754,9 @@ class FloatingVideoOverlay(private val appContext: Context) {
         attachedTrack = null
         activeSessionId = 0L
         windowParams = null
-        layoutChangeListener = null
         controlsVisible = false
         closeArmed = false
         pendingAspectRatio = null
-        firstFrameRendered = false
         resetPinchState()
     }
 
@@ -916,8 +764,7 @@ class FloatingVideoOverlay(private val appContext: Context) {
         if (rotatedWidth <= 0 || rotatedHeight <= 0) return
         val nextRatio = FloatingVideoGeometry.computeAspectRatio(rotatedWidth, rotatedHeight, aspectRatio)
         if (abs(nextRatio - aspectRatio) < 0.01f) return
-        if (isPinchActive || isWindowFullscreen || pendingPinchExpand || pendingCompactCommit != null) {
-            // Não disputa com o gesto de pinça; aplica assim que o layout compacto retornar
+        if (isPinchActive) {
             pendingAspectRatio = nextRatio
             return
         }
@@ -925,14 +772,16 @@ class FloatingVideoOverlay(private val appContext: Context) {
     }
 
     private fun applyAspectRatioNow(nextRatio: Float) {
-        val host = rootHost ?: return
-        val card = cardView ?: return
-        val params = windowParams ?: return
+        if (rootHost == null || windowParams == null) return
         aspectRatio = nextRatio
 
         val screen = readScreenMetrics()
+        val baseW = pendingBounds?.width ?: committedWidthPx
+        val baseH = pendingBounds?.height ?: committedHeightPx
+        val baseLeft = pendingBounds?.left ?: compactScreenLeftPx
+        val baseTop = pendingBounds?.top ?: compactScreenTopPx
         val (newW, newH) = FloatingVideoGeometry.clampSizeForAspect(
-            requestedWidthPx = desiredWidthPx.coerceAtLeast(cardWidthPx),
+            requestedWidthPx = desiredWidthPx.coerceAtLeast(baseW),
             aspectRatio = aspectRatio,
             minWidthPx = dp(MIN_WIDTH_DP),
             screenWidthPx = screen.widthPx,
@@ -942,42 +791,26 @@ class FloatingVideoOverlay(private val appContext: Context) {
             minHeightPx = dp(MIN_HEIGHT_DP)
         )
         val (newScreenLeft, newScreenTop) = FloatingVideoGeometry.clampPosition(
-            left = cardScreenLeftPx,
-            top = cardScreenTopPx,
+            left = baseLeft,
+            top = baseTop,
             width = newW,
             height = newH,
             screenWidthPx = screen.widthPx,
             screenHeightPx = screen.heightPx,
-            insetTopPx = minOf(screen.insetTopPx, cardScreenTopPx.coerceAtLeast(0)),
+            insetTopPx = minOf(screen.insetTopPx, baseTop.coerceAtLeast(0)),
             insetBottomPx = minOf(
                 screen.insetBottomPx,
-                (screen.heightPx - (cardScreenTopPx + cardHeightPx)).coerceAtLeast(0)
+                (screen.heightPx - (baseTop + baseH)).coerceAtLeast(0)
             )
         )
-        val newLeft = newScreenLeft - compactOriginOffsetX
-        val newTop = newScreenTop - compactOriginOffsetY
-        if (newW != cardWidthPx || newH != cardHeightPx || newLeft != cardLeftPx || newTop != cardTopPx) {
-            cardWidthPx = newW
-            cardHeightPx = newH
-            desiredWidthPx = newW
-            cardScreenLeftPx = newScreenLeft
-            cardScreenTopPx = newScreenTop
-            cardLeftPx = newLeft
-            cardTopPx = newTop
-            val cardLp = (card.layoutParams as? FrameLayout.LayoutParams)
-                ?: FrameLayout.LayoutParams(newW, newH, Gravity.TOP or Gravity.START)
-            cardLp.width = newW
-            cardLp.height = newH
-            card.layoutParams = cardLp
-            card.invalidateOutline()
-            videoView?.invalidateOutline()
-            videoView?.updateLayoutAspectRatio(newW, newH)
-            params.width = newW
-            params.height = newH
-            params.x = newLeft
-            params.y = newTop
-            runCatching { windowManager.updateViewLayout(host, params) }
-        }
+        scheduleBoundsUpdate(
+            FloatingVideoGeometry.Bounds(
+                left = newScreenLeft,
+                top = newScreenTop,
+                width = newW,
+                height = newH
+            )
+        )
     }
 
     private fun readScreenMetrics(): ScreenMetrics {
@@ -1057,11 +890,6 @@ class FloatingVideoOverlay(private val appContext: Context) {
             eglRenderer.setMirror(false)
             eglRenderer.setLayoutAspectRatio(initialAspectRatio)
             surfaceTextureListener = this
-        }
-
-        fun updateLayoutAspectRatio(width: Int, height: Int) {
-            if (released || width <= 0 || height <= 0) return
-            eglRenderer.setLayoutAspectRatio(width.toFloat() / height.toFloat())
         }
 
         override fun onFrame(frame: VideoFrame) {
