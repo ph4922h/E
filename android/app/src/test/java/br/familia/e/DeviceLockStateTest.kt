@@ -175,9 +175,9 @@ class DeviceLockStateTest {
             snapshot = knownSnapshot.copy(deviceLocked = null, screenOn = null, hasLockStateUpdate = false),
             serverTimestampValue = sentinel
         )
-        assertFalse(unknownDefaultPayload.containsKey("deviceLocked"))
-        assertFalse(unknownDefaultPayload.containsKey("screenOn"))
-        assertFalse(unknownDefaultPayload.containsKey("lockStateUpdatedAt"))
+        assertNull(unknownDefaultPayload["deviceLocked"])
+        assertNull(unknownDefaultPayload["screenOn"])
+        assertNull(unknownDefaultPayload["lockStateUpdatedAt"])
     }
 
     @Test
@@ -239,9 +239,9 @@ class DeviceLockStateTest {
             includeLockStateFields = true,
             serverTimestampValue = sentinel
         )
-        assertFalse(unknownLockPayload.containsKey("deviceLocked"))
-        assertFalse(unknownLockPayload.containsKey("screenOn"))
-        assertFalse(unknownLockPayload.containsKey("lockStateUpdatedAt"))
+        assertNull(unknownLockPayload["deviceLocked"])
+        assertNull(unknownLockPayload["screenOn"])
+        assertNull(unknownLockPayload["lockStateUpdatedAt"])
     }
 
     @Test

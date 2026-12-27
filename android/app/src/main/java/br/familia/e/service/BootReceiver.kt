@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import br.familia.e.HeSessionCoordinator
+import com.google.firebase.FirebaseApp
 
 /**
  * Restaura a conexão H <-> E automaticamente após reinicialização do aparelho
@@ -16,8 +17,15 @@ class BootReceiver : BroadcastReceiver() {
         if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) {
             return
         }
+        val appContext = context.applicationContext
+        runCatching {
+            if (FirebaseApp.getApps(appContext).isEmpty()) {
+                FirebaseApp.initializeApp(appContext)
+            }
+        }
+        TelemetryWakeReceiver.cancelTaskRecoveryAlarm(appContext)
         Log.i(TAG, "Restoring E background session on $action")
-        HeSessionCoordinator.restoreSessionIfPaired(context.applicationContext, startService = true)
+        HeSessionCoordinator.restoreSessionIfPaired(appContext, startService = true)
     }
 
     companion object {

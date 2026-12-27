@@ -1,6 +1,8 @@
 package br.familia.e
 
 import android.app.Application
+import android.content.Context
+import android.os.PowerManager
 import android.util.Log
 import com.google.firebase.FirebaseApp
 
@@ -19,7 +21,11 @@ class HeApplication : Application() {
             Log.w(TAG, "Firebase init skipped in Application.onCreate: ${e.message}")
         }
         HeSessionCoordinator.ensureInitialized(this)
-        HeSessionCoordinator.restoreSessionIfPaired(this, startService = false)
+        val canStartFromBg = runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isIgnoringBatteryOptimizations(packageName) == true
+        }.getOrDefault(false)
+        HeSessionCoordinator.restoreSessionIfPaired(this, startService = canStartFromBg)
     }
 
     companion object {

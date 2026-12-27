@@ -22,7 +22,10 @@ import br.familia.e.data.SignalDoc
 import br.familia.e.service.CallForegroundService
 import br.familia.e.service.HeConnectionService
 import br.familia.e.service.ScreenCaptureForegroundService
+import br.familia.e.service.TelemetryWakeReceiver
 import br.familia.e.telemetry.DeviceLockStateReader
+import br.familia.e.telemetry.NetworkReconnectTracker
+import br.familia.e.telemetry.NetworkTransition
 import br.familia.e.telemetry.TelemetryReporter
 import br.familia.e.ui.FloatingConsentOverlay
 import br.familia.e.webrtc.HeWebRtcManager
@@ -96,7 +99,7 @@ object HeSessionCoordinator {
     private var callListener: ListenerRegistration? = null
     private var screenListener: ListenerRegistration? = null
     private var listenerReattachScheduled = false
-    private var lastNetworkRefreshAtMs = 0L
+    private val networkTracker = NetworkReconnectTracker(throttleMs = NETWORK_REFRESH_THROTTLE_MS)
 
     private var activeCallSignal: SignalDoc? = null
     private var activeScreenSignal: SignalDoc? = null
@@ -125,6 +128,8 @@ object HeSessionCoordinator {
         ensureInitialized(context)
         return webRtcManager.getEglBaseContext()
     }
+
+    fun isAppInForeground(): Boolean = appInForeground
 
     fun setAppForeground(inForeground: Boolean) {
         appInForeground = inForeground
@@ -166,7 +171,27 @@ object HeSessionCoordinator {
 
     fun onPermissionsChanged() {
         if (!initialized) return
+        if (activeRoomCode != null && HeConnectionService.isRunning) {
+            HeConnectionService.start(appContext)
+        }
         telemetryReporter.onPermissionsChanged()
+    }
+
+    fun onWifiSsidChanged(context: Context, ssid: String?) {
+        ensureInitialized(context)
+        telemetryReporter.updateModernWifiSsid(ssid)
+    }
+
+    fun onHeartbeatAlarm(context: Context, onComplete: () -> Unit) {
+        ensureInitialized(context)
+        if (activeRoomCode == null || activeUserUid == null) {
+            restoreSessionIfPaired(appContext, startService = false)
+        }
+        if (activeRoomCode == null || activeUserUid == null) {
+            onComplete()
+            return
+        }
+        telemetryReporter.onHeartbeatAlarm(onComplete)
     }
 
     @Synchronized
@@ -184,11 +209,25 @@ object HeSessionCoordinator {
     }
 
     @Synchronized
-    fun onNetworkAvailable(context: Context) {
+    fun onNetworkLost() {
+        networkTracker.onNetworkLost()
+    }
+
+    @Synchronized
+    fun onNetworkCapabilitiesChanged(
+        context: Context,
+        hasInternet: Boolean,
+        isValidated: Boolean
+    ) {
         ensureInitialized(context)
-        val now = System.currentTimeMillis()
-        if (now - lastNetworkRefreshAtMs < NETWORK_REFRESH_THROTTLE_MS) return
-        lastNetworkRefreshAtMs = now
+        val transition = networkTracker.onNetworkCapabilities(
+            hasInternet = hasInternet,
+            isValidated = isValidated,
+            nowMs = System.currentTimeMillis()
+        )
+        if (transition == NetworkTransition.NOT_READY || transition == NetworkTransition.THROTTLED) {
+            return
+        }
 
         runCatching {
             FirebaseFirestore.getInstance(HeProtocol.FIRESTORE_DATABASE_ID).enableNetwork()
@@ -197,10 +236,12 @@ object HeSessionCoordinator {
         val roomCode = activeRoomCode ?: store.getRoomId().trim().takeIf { it.isNotEmpty() }
         val user = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
         if (roomCode != null && user != null) {
-            if (roomListener == null || messageListener == null || callListener == null || screenListener == null) {
+            if (transition == NetworkTransition.RECONNECTED ||
+                roomListener == null || messageListener == null || callListener == null || screenListener == null
+            ) {
                 attachListeners(roomCode, user.uid)
             }
-            telemetryReporter.publishNow()
+            telemetryReporter.onNetworkRestored()
         }
     }
 
@@ -314,6 +355,7 @@ object HeSessionCoordinator {
         stopCallInternal(notifyRemote = false)
         stopScreenInternal(notifyRemote = false)
         detachListeners()
+        TelemetryWakeReceiver.cancelTaskRecoveryAlarm(appContext)
         telemetryReporter.stop()
         HeConnectionService.stop(appContext)
         floatingOverlay.dismiss()
@@ -332,6 +374,7 @@ object HeSessionCoordinator {
         stopCallInternal(notifyRemote = false)
         stopScreenInternal(notifyRemote = false)
         detachListeners()
+        TelemetryWakeReceiver.cancelTaskRecoveryAlarm(appContext)
         telemetryReporter.stop()
         HeConnectionService.stop(appContext)
         floatingOverlay.dismiss()

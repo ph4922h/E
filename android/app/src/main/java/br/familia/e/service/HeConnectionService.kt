@@ -1,5 +1,6 @@
 package br.familia.e.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,11 +10,13 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.WifiInfo
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
@@ -22,16 +25,16 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import br.familia.e.HeSessionCoordinator
 import br.familia.e.MainActivity
+import br.familia.e.data.DeviceStateStore
 
 /**
- * Serviço leve e silencioso que mantém a sinalização H <-> E conectada em segundo plano
- * e dispara reconexão automática quando a rede oscila (Wi-Fi / 4G / 5G).
- *
- * Usa foregroundServiceType="remoteMessaging" (compatível com Android 14/15 sem limite de 6h).
+ * Serviço leve e silencioso que mantém a sinalização H <-> E conectada em segundo plano,
+ * observa mudanças de tela/bloqueio, rede validada, Wi-Fi e recupera após remoção dos recentes.
  */
 class HeConnectionService : Service() {
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallbackRegistered = false
+    private var wifiCallbackRegistered = false
     private var screenStateReceiverRegistered = false
 
     private val screenStateReceiver = object : BroadcastReceiver() {
@@ -54,16 +57,60 @@ class HeConnectionService : Service() {
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            Log.i(TAG, "Network available; ensuring H <-> E listeners are active")
-            HeSessionCoordinator.onNetworkAvailable(applicationContext)
+            val caps = connectivityManager?.getNetworkCapabilities(network)
+            val hasInternet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+            val isValidated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+            if (hasInternet && isValidated) {
+                Log.i(TAG, "Validated network available; restoring H <-> E connectivity")
+                HeSessionCoordinator.onNetworkCapabilitiesChanged(
+                    context = applicationContext,
+                    hasInternet = true,
+                    isValidated = true
+                )
+            }
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-            if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
-                HeSessionCoordinator.onNetworkAvailable(applicationContext)
+            val hasInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            val isValidated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            HeSessionCoordinator.onNetworkCapabilitiesChanged(
+                context = applicationContext,
+                hasInternet = hasInternet,
+                isValidated = isValidated
+            )
+        }
+
+        override fun onLost(network: Network) {
+            val cm = connectivityManager
+            val activeCaps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            val stillValidated = activeCaps != null &&
+                activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            if (!stillValidated) {
+                Log.i(TAG, "Network lost; marking offline until validated internet returns")
+                HeSessionCoordinator.onNetworkLost()
             }
         }
     }
+
+    private val wifiCallback: ConnectivityManager.NetworkCallback? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
+                override fun onCapabilitiesChanged(
+                    network: Network,
+                    networkCapabilities: NetworkCapabilities
+                ) {
+                    val ssid = (networkCapabilities.transportInfo as? WifiInfo)?.ssid
+                    HeSessionCoordinator.onWifiSsidChanged(applicationContext, ssid)
+                }
+
+                override fun onLost(network: Network) {
+                    HeSessionCoordinator.onWifiSsidChanged(applicationContext, null)
+                }
+            }
+        } else {
+            null
+        }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -76,21 +123,15 @@ class HeConnectionService : Service() {
             else -> {
                 ensureChannel()
                 val notification = buildNotification()
-                val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
-                } else {
-                    0
-                }
-                try {
-                    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Unable to start HeConnectionService in foreground: ${e.message}")
+                if (!startForegroundSafely(notification)) {
                     stopSelfCleanly()
                     return START_NOT_STICKY
                 }
                 isRunning = true
                 registerNetworkCallback()
+                registerWifiCallback()
                 registerScreenStateReceiver()
+                TelemetryWakeReceiver.cancelTaskRecoveryAlarm(applicationContext)
                 HeSessionCoordinator.restoreSessionIfPaired(applicationContext, startService = false)
                 HeSessionCoordinator.onDeviceLockStateChanged(
                     context = applicationContext,
@@ -102,25 +143,100 @@ class HeConnectionService : Service() {
         }
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        val isPaired = runCatching {
+            DeviceStateStore(applicationContext).getRoomId().isNotBlank()
+        }.getOrDefault(false)
+        if (isPaired) {
+            Log.i(TAG, "Task removed from recents while paired; scheduling safe session recovery")
+            TelemetryWakeReceiver.scheduleTaskRecoveryAlarm(applicationContext, delayMs = 2_000L)
+        }
+    }
+
     override fun onDestroy() {
         unregisterScreenStateReceiver()
+        unregisterWifiCallback()
         unregisterNetworkCallback()
         isRunning = false
         super.onDestroy()
+    }
+
+    private fun startForegroundSafely(notification: Notification): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            return runCatching {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, 0)
+                true
+            }.onFailure { e ->
+                Log.w(TAG, "Unable to start HeConnectionService in foreground: ${e.message}")
+            }.getOrDefault(false)
+        }
+
+        val includeLocation = canUseLocationForegroundService()
+        val preferredType = if (includeLocation) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+        } else {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+        }
+
+        val startedPreferred = runCatching {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, preferredType)
+            true
+        }.getOrElse { e ->
+            Log.w(TAG, "Preferred FGS start failed (includeLocation=$includeLocation): ${e.message}")
+            false
+        }
+        if (startedPreferred) return true
+
+        if (includeLocation) {
+            // Fallback seguro para remoteMessaging se o sistema bloquear tipo location em background
+            return runCatching {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+                )
+                true
+            }.onFailure { e ->
+                Log.w(TAG, "Fallback remoteMessaging FGS start failed: ${e.message}")
+            }.getOrDefault(false)
+        }
+        return false
+    }
+
+    private fun canUseLocationForegroundService(): Boolean {
+        val hasAnyLoc = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+        if (!hasAnyLoc) return false
+
+        val hasBgLoc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.ACCESS_BACKGROUND_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        return hasBgLoc || HeSessionCoordinator.isAppInForeground()
     }
 
     private fun registerNetworkCallback() {
         if (networkCallbackRegistered) return
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         connectivityManager = cm
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .build()
         runCatching {
-            cm.registerNetworkCallback(request, networkCallback)
+            cm.registerDefaultNetworkCallback(networkCallback)
             networkCallbackRegistered = true
         }.onFailure { e ->
-            Log.w(TAG, "Failed registering network callback: ${e.message}")
+            Log.w(TAG, "Failed registering default network callback: ${e.message}")
         }
     }
 
@@ -128,6 +244,32 @@ class HeConnectionService : Service() {
         if (!networkCallbackRegistered) return
         runCatching { connectivityManager?.unregisterNetworkCallback(networkCallback) }
         networkCallbackRegistered = false
+    }
+
+    private fun registerWifiCallback() {
+        if (wifiCallbackRegistered || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val cb = wifiCallback ?: return
+        val cm = connectivityManager
+            ?: (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.also {
+                connectivityManager = it
+            }
+            ?: return
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .build()
+        runCatching {
+            cm.registerNetworkCallback(request, cb)
+            wifiCallbackRegistered = true
+        }.onFailure { e ->
+            Log.w(TAG, "Failed registering Wi-Fi info callback: ${e.message}")
+        }
+    }
+
+    private fun unregisterWifiCallback() {
+        if (!wifiCallbackRegistered) return
+        val cb = wifiCallback ?: return
+        runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
+        wifiCallbackRegistered = false
     }
 
     private fun registerScreenStateReceiver() {
@@ -138,8 +280,6 @@ class HeConnectionService : Service() {
             addAction(Intent.ACTION_USER_PRESENT)
         }
         runCatching {
-            // RECEIVER_NOT_EXPORTED atende Android 13/14/15 e recebe broadcasts protegidos do sistema
-            // bloqueando intents forjados por outros apps.
             ContextCompat.registerReceiver(
                 this,
                 screenStateReceiver,
@@ -160,6 +300,7 @@ class HeConnectionService : Service() {
 
     private fun stopSelfCleanly() {
         unregisterScreenStateReceiver()
+        unregisterWifiCallback()
         unregisterNetworkCallback()
         isRunning = false
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)

@@ -8,6 +8,7 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.WriteBatch
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -592,28 +593,43 @@ class RoomRepository {
             "ownerUid" to snapshot.ownerUid,
             "batteryPercent" to safeBattery,
             "batteryCharging" to snapshot.batteryCharging,
-            "batteryUpdatedAt" to if (snapshot.hasBatteryUpdate) serverTimestampValue else null,
             "wifiName" to safeWifi,
             "lat" to safeLat,
             "lng" to safeLng,
             "accuracyMeters" to safeAcc,
             "locationSharing" to snapshot.locationSharing,
-            "locationUpdatedAt" to if (snapshot.hasLocationUpdate) serverTimestampValue else null,
             "cameraSharing" to snapshot.cameraSharing,
             "micSharing" to snapshot.micSharing,
             "screenSharing" to snapshot.screenSharing,
             "updatedAt" to serverTimestampValue
         )
 
-        // Os campos de bloqueio só entram no payload quando explicitamente ativados
-        // após a atualização das firestore.rules publicadas (evita PERMISSION_DENIED).
-        if (includeLockStateFields && snapshot.deviceLocked != null && snapshot.screenOn != null) {
-            payload["deviceLocked"] = snapshot.deviceLocked
-            payload["screenOn"] = snapshot.screenOn
-            payload["lockStateUpdatedAt"] = if (snapshot.hasLockStateUpdate) {
-                serverTimestampValue
+        if (snapshot.hasBatteryUpdate) {
+            payload["batteryUpdatedAt"] = serverTimestampValue
+        } else if (safeBattery == null) {
+            payload["batteryUpdatedAt"] = null
+        }
+
+        // Só renova locationUpdatedAt quando houver coordenada realmente nova;
+        // caso contrário omite no merge() para preservar o Timestamp real no Firestore.
+        if (snapshot.hasLocationUpdate) {
+            payload["locationUpdatedAt"] = serverTimestampValue
+        } else if (!snapshot.locationSharing || safeLat == null || safeLng == null) {
+            payload["locationUpdatedAt"] = null
+        }
+
+        // Os campos de bloqueio seguem as firestore.rules publicadas.
+        if (includeLockStateFields) {
+            if (snapshot.deviceLocked != null && snapshot.screenOn != null) {
+                payload["deviceLocked"] = snapshot.deviceLocked
+                payload["screenOn"] = snapshot.screenOn
+                if (snapshot.hasLockStateUpdate) {
+                    payload["lockStateUpdatedAt"] = serverTimestampValue
+                }
             } else {
-                null
+                payload["deviceLocked"] = null
+                payload["screenOn"] = null
+                payload["lockStateUpdatedAt"] = null
             }
         }
 
@@ -633,7 +649,7 @@ class RoomRepository {
         firestore()
             .collection("rooms").document(roomCode)
             .collection("state").document("telemetry")
-            .set(payload)
+            .set(payload, SetOptions.merge())
             .addOnSuccessListener {
                 onComplete?.invoke(Result.success(Unit))
             }
