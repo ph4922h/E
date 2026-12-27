@@ -217,6 +217,7 @@ object HeSessionCoordinator {
         }
         val snapshot = telemetryReporter.onDeviceLockStateChanged(action)
         Log.d(TAG, "Lock state updated ($reason): status=${snapshot.status}")
+        syncCustomVideoOverlay()
     }
 
     fun clearStatusNotice() {
@@ -229,6 +230,7 @@ object HeSessionCoordinator {
             HeConnectionService.start(appContext)
         }
         telemetryReporter.onPermissionsChanged()
+        syncCustomVideoOverlay()
     }
 
     fun onWifiSsidChanged(context: Context, ssid: String?) {
@@ -796,10 +798,14 @@ object HeSessionCoordinator {
                 signal = signal,
                 onPhaseChanged = { phase ->
                     _uiState.update { it.copy(callPhase = phase) }
+                    if (phase == PeerConnPhase.CONNECTED && _uiState.value.remoteVideoTrack != null) {
+                        syncCustomVideoOverlay()
+                    }
                 },
                 onRemoteVideoTrack = { track ->
                     _uiState.update { it.copy(remoteVideoTrack = track) }
-                            },
+                    syncCustomVideoOverlay()
+                },
                 onControlStateChanged = { torch, facing ->
                     _uiState.update { it.copy(torchEnabled = torch, cameraFacing = facing) }
                 },

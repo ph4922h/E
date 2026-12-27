@@ -8,6 +8,17 @@ import org.junit.Test
 class FloatingVideoStateControllerTest {
 
     @Test
+    fun backgroundFirstStart_showsOverlayImmediatelyWithoutOpenAndCloseCycle() {
+        val controller = FloatingVideoStateController()
+        // App nunca foi aberto nesta sessão; chega vídeo remoto em segundo plano
+        assertFalse(controller.isAppInForeground)
+        assertFalse(controller.shouldShowOverlay())
+
+        controller.onRemoteVideoChanged(true)
+        assertTrue(controller.shouldShowOverlay())
+    }
+
+    @Test
     fun leaveDuringVideoCall_showsOverlay_andReturnHidesIt() {
         val controller = FloatingVideoStateController()
         controller.onForegroundChanged(true)
@@ -27,15 +38,14 @@ class FloatingVideoStateControllerTest {
     @Test
     fun doubleTapClose_blocksReopenUntilEnterAndLeaveAgain() {
         val controller = FloatingVideoStateController()
-        controller.onForegroundChanged(true)
-        controller.onRemoteVideoChanged(true)
         controller.onForegroundChanged(false)
+        controller.onRemoteVideoChanged(true)
         assertTrue(controller.shouldShowOverlay())
 
         controller.onUserDismissedWithDoubleTap()
         assertFalse(controller.shouldShowOverlay())
 
-        // Callbacks, reconexões ou atualizações de vídeo NÃO podem reabrir o minivisor
+        // Callbacks, reconexões, desbloqueio ou atualizações de vídeo NÃO podem reabrir o minivisor
         controller.onRemoteVideoChanged(true)
         controller.onForegroundChanged(false)
         assertFalse(controller.shouldShowOverlay())
