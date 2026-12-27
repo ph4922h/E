@@ -576,11 +576,11 @@ class RoomRepository {
             }
     }
 
-    fun writeTelemetry(
-        roomCode: String,
+    internal fun buildTelemetryPayload(
         snapshot: TelemetrySnapshot,
-        onComplete: ((Result<Unit>) -> Unit)? = null
-    ) {
+        includeLockStateFields: Boolean = HeProtocol.ENABLE_LOCK_STATE_TELEMETRY,
+        serverTimestampValue: Any = FieldValue.serverTimestamp()
+    ): HashMap<String, Any?> {
         val safeBattery = snapshot.batteryPercent?.coerceIn(0, 100)
         val safeWifi = snapshot.wifiName?.trim()?.takeIf { it.isNotEmpty() }
             ?.take(HeProtocol.MAX_WIFI_NAME_LENGTH)
@@ -592,17 +592,42 @@ class RoomRepository {
             "ownerUid" to snapshot.ownerUid,
             "batteryPercent" to safeBattery,
             "batteryCharging" to snapshot.batteryCharging,
-            "batteryUpdatedAt" to if (snapshot.hasBatteryUpdate) FieldValue.serverTimestamp() else null,
+            "batteryUpdatedAt" to if (snapshot.hasBatteryUpdate) serverTimestampValue else null,
             "wifiName" to safeWifi,
             "lat" to safeLat,
             "lng" to safeLng,
             "accuracyMeters" to safeAcc,
             "locationSharing" to snapshot.locationSharing,
-            "locationUpdatedAt" to if (snapshot.hasLocationUpdate) FieldValue.serverTimestamp() else null,
+            "locationUpdatedAt" to if (snapshot.hasLocationUpdate) serverTimestampValue else null,
             "cameraSharing" to snapshot.cameraSharing,
             "micSharing" to snapshot.micSharing,
             "screenSharing" to snapshot.screenSharing,
-            "updatedAt" to FieldValue.serverTimestamp()
+            "updatedAt" to serverTimestampValue
+        )
+
+        // Os campos de bloqueio só entram no payload quando explicitamente ativados
+        // após a atualização das firestore.rules publicadas (evita PERMISSION_DENIED).
+        if (includeLockStateFields && snapshot.deviceLocked != null && snapshot.screenOn != null) {
+            payload["deviceLocked"] = snapshot.deviceLocked
+            payload["screenOn"] = snapshot.screenOn
+            payload["lockStateUpdatedAt"] = if (snapshot.hasLockStateUpdate) {
+                serverTimestampValue
+            } else {
+                null
+            }
+        }
+
+        return payload
+    }
+
+    fun writeTelemetry(
+        roomCode: String,
+        snapshot: TelemetrySnapshot,
+        onComplete: ((Result<Unit>) -> Unit)? = null
+    ) {
+        val payload = buildTelemetryPayload(
+            snapshot = snapshot,
+            includeLockStateFields = HeProtocol.ENABLE_LOCK_STATE_TELEMETRY
         )
 
         firestore()

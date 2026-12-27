@@ -1,7 +1,6 @@
 package br.familia.e
 
 import android.Manifest
-import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -23,6 +22,7 @@ import br.familia.e.data.SignalDoc
 import br.familia.e.service.CallForegroundService
 import br.familia.e.service.HeConnectionService
 import br.familia.e.service.ScreenCaptureForegroundService
+import br.familia.e.telemetry.DeviceLockStateReader
 import br.familia.e.telemetry.TelemetryReporter
 import br.familia.e.ui.FloatingConsentOverlay
 import br.familia.e.webrtc.HeWebRtcManager
@@ -130,8 +130,28 @@ object HeSessionCoordinator {
 
     private fun canPresentFloatingOverlayNow(): Boolean {
         if (!Settings.canDrawOverlays(appContext)) return false
-        val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-        return km?.isKeyguardLocked != true
+        return DeviceLockStateReader.canPresentOverlay(appContext)
+    }
+
+    /**
+     * Ponto central chamado por HeConnectionService no início e em eventos
+     * ACTION_SCREEN_ON, ACTION_SCREEN_OFF e ACTION_USER_PRESENT.
+     * Não reativa sessões nem publica telemetria se o dispositivo estiver desvinculado.
+     */
+    fun onDeviceLockStateChanged(
+        context: Context,
+        action: String? = null,
+        reason: String = "system_event"
+    ) {
+        ensureInitialized(context)
+        if (activeRoomCode == null || activeUserUid == null) {
+            return
+        }
+        val snapshot = telemetryReporter.onDeviceLockStateChanged(action)
+        Log.d(TAG, "Lock state updated ($reason): status=${snapshot.status}")
+        if (snapshot.isKnown) {
+            webRtcManager.sendDeviceLockState(snapshot)
+        }
     }
 
     fun clearStatusNotice() {
@@ -570,7 +590,8 @@ object HeSessionCoordinator {
             onFailed = { message ->
                 Log.w(TAG, "Call session ended with error: $message")
                 stopCallInternal(notifyRemote = true)
-            }
+            },
+            lockStateProvider = { DeviceLockStateReader.read(appContext) }
         )
     }
 

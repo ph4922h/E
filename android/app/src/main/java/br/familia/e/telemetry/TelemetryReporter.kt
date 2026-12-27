@@ -38,6 +38,10 @@ class TelemetryReporter(
     private var lastLocation: Location? = null
     private var listeningLocation = false
 
+    @Volatile
+    var latestLockState: DeviceLockSnapshot = DeviceLockSnapshot.UNKNOWN
+        private set
+
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
             lastLocation = location
@@ -69,6 +73,7 @@ class TelemetryReporter(
         stop()
         activeRoomCode = roomCode
         activeOwnerUid = ownerUid
+        latestLockState = DeviceLockStateReader.read(appContext)
         ensureLocationUpdates()
         refreshLastKnownLocation()
         publishNow()
@@ -83,6 +88,7 @@ class TelemetryReporter(
         cameraSharing = false
         micSharing = false
         screenSharing = false
+        latestLockState = DeviceLockSnapshot.UNKNOWN
     }
 
     fun updateMediaFlags(camera: Boolean, mic: Boolean, screen: Boolean) {
@@ -102,7 +108,21 @@ class TelemetryReporter(
         publishNow()
     }
 
-    fun publishNow() {
+    /**
+     * Atualiza o estado centralizado de bloqueio/tela após eventos do sistema
+     * (ACTION_SCREEN_ON, ACTION_SCREEN_OFF, ACTION_USER_PRESENT) ou início do serviço.
+     * Só publica telemetria quando há sessão ativa pareada.
+     */
+    fun onDeviceLockStateChanged(action: String? = null): DeviceLockSnapshot {
+        val lockState = DeviceLockStateReader.read(appContext, actionOverride = action)
+        latestLockState = lockState
+        if (activeRoomCode != null && activeOwnerUid != null) {
+            publishNow(lockStateOverride = lockState)
+        }
+        return lockState
+    }
+
+    fun publishNow(lockStateOverride: DeviceLockSnapshot? = null) {
         val roomCode = activeRoomCode ?: return
         val ownerUid = activeOwnerUid ?: return
 
@@ -110,6 +130,8 @@ class TelemetryReporter(
         val wifiName = readWifiName()
         val hasLocPerm = hasAnyLocationPermission()
         val loc = if (hasLocPerm) lastLocation else null
+        val lockState = lockStateOverride ?: DeviceLockStateReader.read(appContext)
+        latestLockState = lockState
 
         val snapshot = TelemetrySnapshot(
             ownerUid = ownerUid,
@@ -124,7 +146,11 @@ class TelemetryReporter(
             hasLocationUpdate = hasLocPerm && loc != null,
             cameraSharing = cameraSharing,
             micSharing = micSharing,
-            screenSharing = screenSharing
+            screenSharing = screenSharing,
+            deviceLocked = lockState.deviceLocked,
+            screenOn = lockState.screenOn,
+            hasLockStateUpdate = lockState.isKnown,
+            lockStateUpdatedAtMs = lockState.updatedAtMs
         )
 
         roomRepository.writeTelemetry(roomCode, snapshot)

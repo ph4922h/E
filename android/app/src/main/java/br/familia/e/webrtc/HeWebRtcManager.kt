@@ -22,6 +22,7 @@ import br.familia.e.data.IceCandidatePayload
 import br.familia.e.data.PeerConnPhase
 import br.familia.e.data.RoomRepository
 import br.familia.e.data.SignalDoc
+import br.familia.e.telemetry.DeviceLockSnapshot
 import com.google.firebase.firestore.ListenerRegistration
 import org.json.JSONObject
 import org.webrtc.AudioSource
@@ -80,6 +81,7 @@ class HeWebRtcManager(
     private var callHasVideo = false
     private var currentCameraFacing = "back"
     private var torchEnabled = false
+    private var lastSentLockState: DeviceLockSnapshot? = null
     private var previousAudioMode: Int? = null
     private var previousSpeakerphone: Boolean? = null
 
@@ -139,7 +141,8 @@ class HeWebRtcManager(
         onPhaseChanged: (PeerConnPhase) -> Unit,
         onRemoteVideoTrack: (VideoTrack?) -> Unit,
         onControlStateChanged: (torch: Boolean, facing: String) -> Unit,
-        onFailed: (String) -> Unit
+        onFailed: (String) -> Unit,
+        lockStateProvider: (() -> DeviceLockSnapshot)? = null
     ) {
         val offerSdp = signal.offerSdp
         if (offerSdp.isNullOrBlank()) {
@@ -209,7 +212,7 @@ class HeWebRtcManager(
                         override fun onDataChannel(dc: DataChannel?) {
                             if (dc != null && dc.label() == HeProtocol.DATA_CHANNEL_CONTROLS) {
                                 executor.execute {
-                                    attachControlsDataChannel(dc, onControlStateChanged)
+                                    attachControlsDataChannel(dc, onControlStateChanged, lockStateProvider)
                                 }
                             }
                         }
@@ -463,7 +466,8 @@ class HeWebRtcManager(
 
     private fun attachControlsDataChannel(
         dc: DataChannel,
-        onControlStateChanged: (torch: Boolean, facing: String) -> Unit
+        onControlStateChanged: (torch: Boolean, facing: String) -> Unit,
+        lockStateProvider: (() -> DeviceLockSnapshot)? = null
     ) {
         callDataChannel?.let { old ->
             runCatching {
@@ -472,13 +476,22 @@ class HeWebRtcManager(
             }
         }
         callDataChannel = dc
+        lastSentLockState = null
         dc.registerObserver(object : DataChannel.Observer {
             override fun onBufferedAmountChange(previousAmount: Long) = Unit
             override fun onStateChange() {
                 Log.i(TAG, "controls DataChannel state=${dc.state()}")
-                if (dc.state() == DataChannel.State.OPEN && callHasVideo) {
-                    sendControlAck(JSONObject().put("type", "camera_facing").put("facing", currentCameraFacing))
-                    sendControlAck(JSONObject().put("type", "torch_state").put("enabled", torchEnabled))
+                if (dc.state() == DataChannel.State.OPEN) {
+                    // Envia o estado inicial de bloqueio tanto em áudio quanto em vídeo
+                    executor.execute {
+                        lockStateProvider?.invoke()?.let { initialLock ->
+                            sendDeviceLockStateInternal(initialLock, force = true)
+                        }
+                    }
+                    if (callHasVideo) {
+                        sendControlAck(JSONObject().put("type", "camera_facing").put("facing", currentCameraFacing))
+                        sendControlAck(JSONObject().put("type", "torch_state").put("enabled", torchEnabled))
+                    }
                 }
             }
 
@@ -569,7 +582,7 @@ class HeWebRtcManager(
             ?: return Result.failure(IllegalStateException("no_flash"))
 
         if (currentCameraFacing == "front") {
-            return Result.failure(IllegalStateException("no_flash"))
+            return Result.failure(IllegalStateException("front_camera"))
         }
 
         return try {
@@ -664,6 +677,31 @@ class HeWebRtcManager(
         }
     }
 
+    /**
+     * Publica o estado de bloqueio/tela no RTCDataChannel "controls" durante uma chamada ativa.
+     * Deduplica estados iguais e ignora silenciosamente se o canal estiver fechado.
+     */
+    fun sendDeviceLockState(snapshot: DeviceLockSnapshot, force: Boolean = false) {
+        if (!snapshot.isKnown) return
+        executor.execute {
+            sendDeviceLockStateInternal(snapshot, force)
+        }
+    }
+
+    private fun sendDeviceLockStateInternal(snapshot: DeviceLockSnapshot, force: Boolean) {
+        if (!snapshot.isKnown) return
+        val dc = callDataChannel ?: return
+        if (dc.state() != DataChannel.State.OPEN) return
+        if (!force && lastSentLockState != null && lastSentLockState!!.matchesState(snapshot)) {
+            return
+        }
+        val raw = snapshot.toControlPayloadJson() ?: return
+        val bytes = raw.toByteArray(Charsets.UTF_8)
+        if (dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))) {
+            lastSentLockState = snapshot
+        }
+    }
+
     private fun sendControlAck(payload: JSONObject) {
         val dc = callDataChannel ?: return
         if (dc.state() != DataChannel.State.OPEN) return
@@ -701,6 +739,7 @@ class HeWebRtcManager(
             }
         }
         callDataChannel = null
+        lastSentLockState = null
 
         callCameraCapturer?.let { cap ->
             runCatching { cap.stopCapture() }

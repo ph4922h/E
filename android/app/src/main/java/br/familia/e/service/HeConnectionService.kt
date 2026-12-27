@@ -5,8 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
@@ -30,6 +32,25 @@ import br.familia.e.MainActivity
 class HeConnectionService : Service() {
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallbackRegistered = false
+    private var screenStateReceiverRegistered = false
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent?) {
+            val action = intent?.action ?: return
+            if (action != Intent.ACTION_SCREEN_ON &&
+                action != Intent.ACTION_SCREEN_OFF &&
+                action != Intent.ACTION_USER_PRESENT
+            ) {
+                return
+            }
+            Log.i(TAG, "System screen/lock event received: $action")
+            HeSessionCoordinator.onDeviceLockStateChanged(
+                context = applicationContext,
+                action = action,
+                reason = action
+            )
+        }
+    }
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -69,13 +90,20 @@ class HeConnectionService : Service() {
                 }
                 isRunning = true
                 registerNetworkCallback()
+                registerScreenStateReceiver()
                 HeSessionCoordinator.restoreSessionIfPaired(applicationContext, startService = false)
+                HeSessionCoordinator.onDeviceLockStateChanged(
+                    context = applicationContext,
+                    action = null,
+                    reason = "service_start"
+                )
                 return START_STICKY
             }
         }
     }
 
     override fun onDestroy() {
+        unregisterScreenStateReceiver()
         unregisterNetworkCallback()
         isRunning = false
         super.onDestroy()
@@ -102,7 +130,36 @@ class HeConnectionService : Service() {
         networkCallbackRegistered = false
     }
 
+    private fun registerScreenStateReceiver() {
+        if (screenStateReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        runCatching {
+            // RECEIVER_NOT_EXPORTED atende Android 13/14/15 e recebe broadcasts protegidos do sistema
+            // bloqueando intents forjados por outros apps.
+            ContextCompat.registerReceiver(
+                this,
+                screenStateReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            screenStateReceiverRegistered = true
+        }.onFailure { e ->
+            Log.w(TAG, "Failed registering screen state receiver: ${e.message}")
+        }
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        if (!screenStateReceiverRegistered) return
+        runCatching { unregisterReceiver(screenStateReceiver) }
+        screenStateReceiverRegistered = false
+    }
+
     private fun stopSelfCleanly() {
+        unregisterScreenStateReceiver()
         unregisterNetworkCallback()
         isRunning = false
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)

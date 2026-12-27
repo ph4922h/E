@@ -25,6 +25,16 @@ object HeProtocol {
     const val SIGNAL_STATUS_ENDED = "ended"
 
     const val DATA_CHANNEL_CONTROLS = "controls"
+    const val CONTROL_TYPE_DEVICE_LOCK_STATE = "device_lock_state"
+    const val LOCK_STATE_FRESH_WINDOW_MS = 2 * 60 * 1000L
+
+    /**
+     * Mantido false até que as firestore.rules publicadas em burnished-thinker-n4flp
+     * (database ai-studio-hhe-2dc1da6b-5ef4-4862-aba7-8382c109d399) sejam atualizadas
+     * para aceitar deviceLocked, screenOn e lockStateUpdatedAt em isValidTelemetry().
+     * Enquanto false, preserva integralmente a telemetria atual (evita PERMISSION_DENIED).
+     */
+    const val ENABLE_LOCK_STATE_TELEMETRY = false
 
     const val MIN_ROOM_CODE_LENGTH = 6
     const val MAX_ROOM_CODE_LENGTH = 32
@@ -80,7 +90,11 @@ data class TelemetrySnapshot(
     val hasLocationUpdate: Boolean = false,
     val cameraSharing: Boolean = false,
     val micSharing: Boolean = false,
-    val screenSharing: Boolean = false
+    val screenSharing: Boolean = false,
+    val deviceLocked: Boolean? = null,
+    val screenOn: Boolean? = null,
+    val hasLockStateUpdate: Boolean = false,
+    val lockStateUpdatedAtMs: Long? = null
 )
 
 enum class PeerConnPhase {
