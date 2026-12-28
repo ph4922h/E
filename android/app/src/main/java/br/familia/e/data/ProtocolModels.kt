@@ -12,6 +12,7 @@ object HeProtocol {
     const val SIGNAL_CALL = "call"
     const val SIGNAL_SCREEN = "screen"
     const val SIGNAL_MESSAGE = "message"
+    const val SIGNAL_YOUTUBE = "youtube"
 
     const val TYPE_AUDIO_CALL = "audio_call"
     const val TYPE_VIDEO_CALL = "video_call"

@@ -34,6 +34,8 @@ import br.familia.e.ui.FloatingVideoOverlay
 import br.familia.e.ui.FloatingVideoStateController
 import br.familia.e.ui.HeartFireworkSimulation
 import br.familia.e.webrtc.HeWebRtcManager
+import br.familia.e.youtube.YouTubeSessionManager
+import br.familia.e.youtube.YouTubeUiState
 import br.familia.e.webrtc.WebRtcConfig
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
@@ -78,9 +80,14 @@ object HeSessionCoordinator {
     private const val TAG = "HeCoordinator"
     private const val INCOMING_CHANNEL_ID = "he_incoming_request_channel"
     private const val INCOMING_NOTIF_ID = 4201
+    private const val YOUTUBE_AUTH_CHANNEL_ID = "he_youtube_auth_channel"
+    private const val YOUTUBE_AUTH_NOTIF_ID = 4202
 
     private val _uiState = MutableStateFlow(SessionUiState())
     val uiState: StateFlow<SessionUiState> = _uiState.asStateFlow()
+
+    val youTubeState: StateFlow<YouTubeUiState>
+        get() = if (initialized) youTubeManager.uiState else _youTubeFallback.asStateFlow()
 
     @Volatile
     private var appInForeground: Boolean = false
@@ -95,6 +102,8 @@ object HeSessionCoordinator {
     private lateinit var floatingOverlay: FloatingConsentOverlay
     private lateinit var floatingVideoOverlay: FloatingVideoOverlay
     private val videoOverlayState = FloatingVideoStateController()
+    private lateinit var youTubeManager: YouTubeSessionManager
+    private val _youTubeFallback = MutableStateFlow(YouTubeUiState())
 
     private const val REATTACH_DELAY_MS = 5_000L
     private const val NETWORK_REFRESH_THROTTLE_MS = 5_000L
@@ -137,6 +146,19 @@ object HeSessionCoordinator {
         }
         floatingOverlay = FloatingConsentOverlay(appContext)
         floatingVideoOverlay = FloatingVideoOverlay(appContext)
+        youTubeManager = YouTubeSessionManager(
+            appContext = appContext,
+            canPresentOverlayNow = { canPresentFloatingOverlayNow() },
+            isAppInForeground = { appInForeground },
+            isCallActive = { _uiState.value.activeCallType != null },
+            isScreenShareActive = { _uiState.value.screenActive },
+            isMessagePopupActive = {
+                _uiState.value.incomingMessage != null || floatingOverlay.isShowingMessage()
+            },
+            postNotification = { title, body -> postYouTubeAuthNotification(title, body) },
+            cancelNotification = { cancelYouTubeAuthNotification() },
+            onListenerError = { scheduleSilentReattach() }
+        )
         ensureIncomingChannel()
         initialized = true
     }
@@ -152,6 +174,7 @@ object HeSessionCoordinator {
         appInForeground = inForeground
         videoOverlayState.onForegroundChanged(inForeground)
         if (!initialized) return
+        youTubeManager.onForegroundChanged(inForeground)
         if (inForeground) {
             floatingVideoOverlay.dismiss()
             floatingOverlay.dismiss(onlyIfNotAnimating = true)
@@ -247,6 +270,22 @@ object HeSessionCoordinator {
         val snapshot = telemetryReporter.onDeviceLockStateChanged(action)
         Log.d(TAG, "Lock state updated ($reason): status=${snapshot.status}")
         syncCustomVideoOverlay()
+        youTubeManager.onDeviceLockStateChanged(action)
+    }
+
+    fun respondToYouTubeAuth(context: Context, accept: Boolean) {
+        ensureInitialized(context)
+        youTubeManager.respondToAuth(accept)
+    }
+
+    fun endYouTubeSession(context: Context) {
+        ensureInitialized(context)
+        youTubeManager.endSessionByUser()
+    }
+
+    fun dismissYouTubeError(context: Context) {
+        ensureInitialized(context)
+        youTubeManager.dismissError()
     }
 
     fun clearStatusNotice() {
@@ -296,6 +335,7 @@ object HeSessionCoordinator {
     @Synchronized
     fun onNetworkLost() {
         networkTracker.onNetworkLost()
+        if (initialized) youTubeManager.onNetworkLost()
     }
 
     @Synchronized
@@ -322,11 +362,13 @@ object HeSessionCoordinator {
         val user = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
         if (roomCode != null && user != null) {
             if (transition == NetworkTransition.RECONNECTED ||
-                roomListener == null || messageListener == null || callListener == null || screenListener == null
+                roomListener == null || messageListener == null || callListener == null || screenListener == null ||
+                !youTubeManager.isListenerAttached()
             ) {
                 attachListeners(roomCode, user.uid)
             }
             telemetryReporter.onNetworkRestored()
+            youTubeManager.onNetworkRestored()
         }
     }
 
@@ -414,6 +456,9 @@ object HeSessionCoordinator {
                 scheduleSilentReattach()
             }
         )
+
+        // 5. Listener independente de YouTube sincronizado (signals/youtube)
+        youTubeManager.attachListener(normalized, myUid)
     }
 
     private fun scheduleSilentReattach() {
@@ -443,6 +488,7 @@ object HeSessionCoordinator {
         TelemetryWakeReceiver.cancelTaskRecoveryAlarm(appContext)
         telemetryReporter.stop()
         HeConnectionService.stop(appContext)
+        youTubeManager.stopAndDetachForUnpair()
         videoOverlayState.reset()
         floatingVideoOverlay.dismiss()
         floatingOverlay.dismiss()
@@ -466,6 +512,7 @@ object HeSessionCoordinator {
         TelemetryWakeReceiver.cancelTaskRecoveryAlarm(appContext)
         telemetryReporter.stop()
         HeConnectionService.stop(appContext)
+        youTubeManager.stopAndDetachForUnpair()
         videoOverlayState.reset()
         floatingVideoOverlay.dismiss()
         floatingOverlay.dismiss()
@@ -503,6 +550,7 @@ object HeSessionCoordinator {
         callListener = null
         screenListener?.remove()
         screenListener = null
+        if (initialized) youTubeManager.detachListener()
     }
 
     // =========================================================================
@@ -522,6 +570,7 @@ object HeSessionCoordinator {
             detachListeners()
             telemetryReporter.stop()
             HeConnectionService.stop(appContext)
+            youTubeManager.stopAndDetachForUnpair()
             videoOverlayState.reset()
             floatingVideoOverlay.dismiss()
             floatingOverlay.dismiss()
@@ -625,6 +674,7 @@ object HeSessionCoordinator {
             return
         }
         _uiState.update { it.copy(incomingMessage = signal) }
+        if (initialized) mainHandler.post { youTubeManager.onCoexistenceStateChanged() }
         if (!appInForeground) {
             if (canPresentFloatingOverlayNow()) {
                 showMessageInOverlay(signal, text)
@@ -692,6 +742,7 @@ object HeSessionCoordinator {
     }
 
     fun finishMessagePresentation(messageKey: String) {
+        if (initialized) mainHandler.post { youTubeManager.onCoexistenceStateChanged() }
         if (activeConfirmingMessageKey != messageKey && ackedMessageKey != messageKey) {
             return
         }
@@ -796,6 +847,7 @@ object HeSessionCoordinator {
         floatingOverlay.dismiss()
         cancelIncomingNotificationIfIdle()
 
+        youTubeManager.onCoexistenceStateChanged()
         CallForegroundService.start(appContext, includeCamera = isVideo) { callFgsStarted ->
             if (activeCallSessionId != sessionId || activeCallSignal !== signal ||
                 activeRoomCode != roomCode || activeUserUid != myUid
@@ -876,6 +928,7 @@ object HeSessionCoordinator {
     }
 
     private fun stopCallInternal(notifyRemote: Boolean, expectedSessionId: Long? = null) {
+        if (initialized) mainHandler.post { youTubeManager.onCoexistenceStateChanged() }
         if (expectedSessionId != null && activeCallSessionId != expectedSessionId) return
         activeCallSessionId += 1L
         val prevSignal = activeCallSignal
@@ -1039,6 +1092,7 @@ object HeSessionCoordinator {
         }
         cancelIncomingNotificationIfIdle()
 
+        youTubeManager.onCoexistenceStateChanged()
         // Android 14/15: iniciar ForegroundService mediaProjection ANTES de getMediaProjection()
         ScreenCaptureForegroundService.startAndAwait(appContext) { ready ->
             onServiceReady?.invoke()
@@ -1085,6 +1139,7 @@ object HeSessionCoordinator {
     }
 
     private fun stopScreenInternal(notifyRemote: Boolean) {
+        if (initialized) mainHandler.post { youTubeManager.onCoexistenceStateChanged() }
         val prev = activeScreenSignal
         val wasActive = _uiState.value.screenActive || ScreenCaptureForegroundService.isRunning
         activeScreenSignal = null
@@ -1131,6 +1186,41 @@ object HeSessionCoordinator {
             description = "Avisos apenas quando H enviar uma mensagem ou iniciar uma chamada de vídeo."
         }
         nm.createNotificationChannel(channel)
+        val ytChannel = NotificationChannel(
+            YOUTUBE_AUTH_CHANNEL_ID,
+            "Convites de vídeo do YouTube",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Avisos quando H pedir autorização para assistir a um vídeo do YouTube."
+        }
+        nm.createNotificationChannel(ytChannel)
+    }
+
+    private fun postYouTubeAuthNotification(title: String, body: String) {
+        val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val openIntent = Intent(appContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pending = PendingIntent.getActivity(
+            appContext,
+            302,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(appContext, YOUTUBE_AUTH_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(pending)
+            .build()
+        runCatching { nm.notify(YOUTUBE_AUTH_NOTIF_ID, notification) }
+    }
+
+    private fun cancelYouTubeAuthNotification() {
+        val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        runCatching { nm.cancel(YOUTUBE_AUTH_NOTIF_ID) }
     }
 
     private fun postIncomingNotification(title: String, body: String) {

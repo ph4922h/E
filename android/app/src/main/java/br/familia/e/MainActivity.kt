@@ -59,6 +59,8 @@ import br.familia.e.ui.OnboardingScreen
 import br.familia.e.ui.PermissionsScreen
 import br.familia.e.ui.RemoteVideoView
 import br.familia.e.ui.SessionOverlays
+import br.familia.e.youtube.YouTubeAuthDialog
+import br.familia.e.youtube.YouTubePhase
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
 import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes
@@ -293,6 +295,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val sessionState by HeSessionCoordinator.uiState.collectAsState()
+            val youTubeState by HeSessionCoordinator.youTubeState.collectAsState()
             val lifecycleOwner = LocalLifecycleOwner.current
 
             DisposableEffect(lifecycleOwner) {
@@ -647,6 +650,39 @@ class MainActivity : ComponentActivity() {
                     },
                     onDismissNotice = { HeSessionCoordinator.clearStatusNotice() }
                 )
+
+                // Diálogo de autorização do YouTube em primeiro plano (30s, Sim/Não)
+                if (isResumed && youTubeState.isAuthPromptVisible && sessionState.incomingMessage == null) {
+                    YouTubeAuthDialog(
+                        state = youTubeState,
+                        onAccept = { HeSessionCoordinator.respondToYouTubeAuth(applicationContext, accept = true) },
+                        onReject = { HeSessionCoordinator.respondToYouTubeAuth(applicationContext, accept = false) }
+                    )
+                }
+
+                // Feedback visível em primeiro plano se a sobreposição estiver indisponível
+                if (isResumed &&
+                    youTubeState.phase == YouTubePhase.ERROR &&
+                    youTubeState.errorCode == "overlay_unavailable"
+                ) {
+                    AlertDialog(
+                        onDismissRequest = { HeSessionCoordinator.dismissYouTubeError(applicationContext) },
+                        title = { Text("Display do YouTube indisponível") },
+                        text = {
+                            Text(
+                                youTubeState.errorMessage
+                                    ?: "Ative a permissão de sobreposição para exibir o vídeo do YouTube."
+                            )
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = { HeSessionCoordinator.dismissYouTubeError(applicationContext) }
+                            ) {
+                                Text("Fechar")
+                            }
+                        }
+                    )
+                }
             }
         }
     }

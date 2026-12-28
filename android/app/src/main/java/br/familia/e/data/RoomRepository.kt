@@ -183,6 +183,7 @@ class RoomRepository {
                     roomRef.collection("signals").document(HeProtocol.SIGNAL_CALL),
                     roomRef.collection("signals").document(HeProtocol.SIGNAL_SCREEN),
                     roomRef.collection("signals").document(HeProtocol.SIGNAL_MESSAGE),
+                    roomRef.collection("signals").document(HeProtocol.SIGNAL_YOUTUBE),
                     roomRef.collection("state").document("telemetry")
                 )
                 val remaining = AtomicInteger(cleanupRefs.size)
