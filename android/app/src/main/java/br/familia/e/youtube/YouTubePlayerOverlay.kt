@@ -20,10 +20,12 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -32,6 +34,8 @@ import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.net.URLEncoder
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -469,8 +473,27 @@ class YouTubePlayerOverlay(private val appContext: Context) {
         videoId: String,
         preferredQuality: String
     ): WebView {
+        val packageName = appContext.packageName
+        val appHost = YouTubeEmbedConfig.resolveAppHost(packageName)
+        val playerPageUrl = YouTubeEmbedConfig.buildPlayerPageUrl(packageName)
+        val htmlBytes = YouTubeEmbedConfig.buildOfficialIframeHtml(
+            videoId = videoId,
+            preferredQuality = preferredQuality,
+            packageName = packageName,
+            bridgeName = JS_BRIDGE_NAME
+        ).toByteArray(Charsets.UTF_8)
+        val interceptHeaders = YouTubeEmbedConfig.buildInterceptResponseHeaders()
+
         val wv = WebView(appContext)
         wv.setBackgroundColor(Color.BLACK)
+
+        runCatching {
+            CookieManager.getInstance().apply {
+                setAcceptCookie(true)
+                setAcceptThirdPartyCookies(wv, true)
+            }
+        }
+
         wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -489,19 +512,49 @@ class YouTubePlayerOverlay(private val appContext: Context) {
             }
         }
         wv.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                val uri = request?.url ?: return null
+                if (uri.scheme.equals("https", ignoreCase = true) &&
+                    uri.host.equals(appHost, ignoreCase = true)
+                ) {
+                    return if (uri.path == YouTubeEmbedConfig.PLAYER_PAGE_PATH) {
+                        WebResourceResponse(
+                            "text/html",
+                            "UTF-8",
+                            200,
+                            "OK",
+                            interceptHeaders,
+                            ByteArrayInputStream(htmlBytes)
+                        )
+                    } else {
+                        WebResourceResponse(
+                            "text/plain",
+                            "UTF-8",
+                            204,
+                            "No Content",
+                            emptyMap(),
+                            ByteArrayInputStream(ByteArray(0))
+                        )
+                    }
+                }
+                return null
+            }
+
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
                 request: WebResourceRequest?
             ): Boolean {
                 val uri: Uri = request?.url ?: return true
-                val host = uri.host?.lowercase().orEmpty()
-                val allowed = uri.scheme == "https" && (
-                    host == "www.youtube.com" ||
-                        host == "youtube.com" ||
-                        host == "m.youtube.com" ||
-                        host == "www.youtube-nocookie.com" ||
-                        host == "youtube-nocookie.com"
-                    )
+                val allowed = YouTubeEmbedConfig.isAllowedNavigation(
+                    scheme = uri.scheme,
+                    host = uri.host,
+                    path = uri.path,
+                    isForMainFrame = request.isForMainFrame,
+                    packageName = packageName
+                )
                 // Bloqueia navegação externa dentro do player
                 return !allowed
             }
@@ -521,8 +574,7 @@ class YouTubePlayerOverlay(private val appContext: Context) {
             }
         }
         wv.addJavascriptInterface(YouTubeJsBridge(wv, sessionId), JS_BRIDGE_NAME)
-        val html = buildOfficialIframeHtml(videoId, preferredQuality)
-        wv.loadDataWithBaseURL("https://www.youtube.com", html, "text/html", "UTF-8", null)
+        wv.loadUrl(playerPageUrl, YouTubeEmbedConfig.buildLoadHeaders(packageName))
         return wv
     }
 
@@ -569,33 +621,174 @@ class YouTubePlayerOverlay(private val appContext: Context) {
         runCatching { wv.destroy() }
     }
 
-    private fun buildOfficialIframeHtml(videoId: String, preferredQuality: String): String {
+    private data class ScreenBounds(
+        val widthPx: Int,
+        val heightPx: Int,
+        val insetTopPx: Int,
+        val insetBottomPx: Int
+    )
+
+    private fun readScreenBounds(): ScreenBounds {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val metrics = windowManager.currentWindowMetrics
+            val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.systemBars()
+            )
+            ScreenBounds(
+                widthPx = metrics.bounds.width(),
+                heightPx = metrics.bounds.height(),
+                insetTopPx = insets.top,
+                insetBottomPx = insets.bottom
+            )
+        } else {
+            val dm = appContext.resources.displayMetrics
+            ScreenBounds(
+                widthPx = dm.widthPixels,
+                heightPx = dm.heightPixels,
+                insetTopPx = 0,
+                insetBottomPx = 0
+            )
+        }
+    }
+
+    private fun clamp(value: Int, minVal: Int, maxVal: Int): Int {
+        return value.coerceIn(minVal, maxVal.coerceAtLeast(minVal))
+    }
+
+    private fun dp(value: Int): Int {
+        return (value * appContext.resources.displayMetrics.density + 0.5f).toInt()
+    }
+
+    companion object {
+        private const val TAG = "HeYouTubePlayerOverlay"
+        private const val JS_BRIDGE_NAME = "HeYouTubeBridge"
+    }
+}
+
+internal object YouTubeEmbedConfig {
+    const val DEFAULT_APP_HOST = "br.familia.e"
+    const val PLAYER_PAGE_PATH = "/youtube-player.html"
+    const val REFERRER_POLICY_HEADER = "Referrer-Policy"
+    const val REFERRER_POLICY_VALUE = "strict-origin-when-cross-origin"
+
+    private val HOST_REGEX = Regex("^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$")
+    private val ALLOWED_SUBFRAME_HOSTS = setOf(
+        "www.youtube.com",
+        "youtube.com",
+        "m.youtube.com",
+        "www.youtube-nocookie.com",
+        "youtube-nocookie.com",
+        "consent.youtube.com",
+        "consent.google.com",
+        "accounts.youtube.com",
+        "accounts.google.com"
+    )
+
+    fun resolveAppHost(packageName: String?): String {
+        val candidate = packageName?.trim()?.lowercase().orEmpty()
+        if (candidate.isEmpty() ||
+            !candidate.contains('.') ||
+            !HOST_REGEX.matches(candidate) ||
+            candidate.contains("youtube") ||
+            candidate.contains("youtu.be") ||
+            candidate == "localhost" ||
+            candidate.endsWith(".localhost")
+        ) {
+            return DEFAULT_APP_HOST
+        }
+        return candidate
+    }
+
+    fun buildPlayerOrigin(packageName: String?): String {
+        return "https://${resolveAppHost(packageName)}"
+    }
+
+    fun buildPlayerReferer(packageName: String?): String {
+        return "${buildPlayerOrigin(packageName)}/"
+    }
+
+    fun buildPlayerPageUrl(packageName: String?): String {
+        return "${buildPlayerOrigin(packageName)}$PLAYER_PAGE_PATH"
+    }
+
+    fun buildLoadHeaders(packageName: String?): Map<String, String> {
+        return mapOf(
+            "Referer" to buildPlayerReferer(packageName),
+            REFERRER_POLICY_HEADER to REFERRER_POLICY_VALUE
+        )
+    }
+
+    fun buildInterceptResponseHeaders(): Map<String, String> {
+        return mapOf(
+            REFERRER_POLICY_HEADER to REFERRER_POLICY_VALUE,
+            "Cache-Control" to "no-store"
+        )
+    }
+
+    fun buildOfficialEmbedUrl(videoId: String, packageName: String?): String {
         val safeId = videoId.trim().takeIf { YouTubeProtocol.isValidVideoId(it) } ?: ""
+        val encodedOrigin = URLEncoder.encode(buildPlayerOrigin(packageName), "UTF-8")
+        val encodedReferrer = URLEncoder.encode(buildPlayerReferer(packageName), "UTF-8")
+        return "https://www.youtube.com/embed/$safeId" +
+            "?enablejsapi=1&autoplay=0&controls=1&playsinline=1&rel=0&modestbranding=1&fs=0" +
+            "&origin=$encodedOrigin&widget_referrer=$encodedReferrer"
+    }
+
+    fun isAllowedNavigation(
+        scheme: String?,
+        host: String?,
+        path: String?,
+        isForMainFrame: Boolean,
+        packageName: String?
+    ): Boolean {
+        val normalizedScheme = scheme?.lowercase().orEmpty()
+        val normalizedHost = host?.lowercase().orEmpty()
+        val normalizedPath = path.orEmpty()
+        if (normalizedScheme != "https") return false
+        if (isForMainFrame) {
+            return normalizedHost == resolveAppHost(packageName) && normalizedPath == PLAYER_PAGE_PATH
+        }
+        return normalizedHost in ALLOWED_SUBFRAME_HOSTS
+    }
+
+    fun buildOfficialIframeHtml(
+        videoId: String,
+        preferredQuality: String,
+        packageName: String?,
+        bridgeName: String = "HeYouTubeBridge"
+    ): String {
         val safeQuality = preferredQuality.trim().replace(Regex("[^a-zA-Z0-9_]"), "")
             .ifEmpty { YouTubeProtocol.PREFERRED_QUALITY }
+        val safeBridge = bridgeName.trim().replace(Regex("[^a-zA-Z0-9_]"), "")
+            .ifEmpty { "HeYouTubeBridge" }
+        val embedUrl = buildOfficialEmbedUrl(videoId, packageName)
+            .replace("\\", "")
+            .replace("'", "")
         return """
 <!DOCTYPE html>
 <html lang="pt-BR">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <meta name="referrer" content="$REFERRER_POLICY_VALUE" />
   <style>
-    html, body, #player { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+    html, body, #player-slot, #player { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; border: 0; display: block; }
   </style>
 </head>
 <body>
-  <div id="player" data-youtube-pip-disabled="true"></div>
+  <div id="player-slot" data-youtube-pip-disabled="true"></div>
   <script>
     (function() {
       var player = null;
       var suppressUntilMs = 0;
       var progressTimer = null;
       var preferredQuality = '$safeQuality';
+      var embedUrl = '$embedUrl';
 
       function emit(payload) {
         try {
-          if (window.$JS_BRIDGE_NAME && window.$JS_BRIDGE_NAME.onEvent) {
-            window.$JS_BRIDGE_NAME.onEvent(JSON.stringify(payload));
+          if (window.$safeBridge && window.$safeBridge.onEvent) {
+            window.$safeBridge.onEvent(JSON.stringify(payload));
           }
         } catch (e) {}
       }
@@ -606,6 +799,10 @@ class YouTubePlayerOverlay(private val appContext: Context) {
             clearInterval(progressTimer);
             progressTimer = null;
           }
+        } catch (e) {}
+        try {
+          var slot = document.getElementById('player-slot');
+          if (slot) slot.innerHTML = '';
         } catch (e) {}
         player = null;
       };
@@ -651,18 +848,26 @@ class YouTubePlayerOverlay(private val appContext: Context) {
 
       window.onYouTubeIframeAPIReady = function() {
         try {
+          var slot = document.getElementById('player-slot');
+          if (!slot) {
+            emit({ event: 'error', code: -99, message: 'Contêiner do player oficial ausente.' });
+            return;
+          }
+          slot.innerHTML = '';
+          var iframe = document.createElement('iframe');
+          iframe.id = 'player';
+          iframe.width = '100%';
+          iframe.height = '100%';
+          iframe.setAttribute('frameborder', '0');
+          iframe.setAttribute('referrerpolicy', '$REFERRER_POLICY_VALUE');
+          iframe.referrerPolicy = '$REFERRER_POLICY_VALUE';
+          iframe.setAttribute('allow', 'autoplay; encrypted-media');
+          iframe.setAttribute('data-youtube-pip-disabled', 'true');
+          iframe.title = 'YouTube Player';
+          iframe.src = embedUrl;
+          slot.appendChild(iframe);
+
           player = new YT.Player('player', {
-            videoId: '$safeId',
-            playerVars: {
-              autoplay: 0,
-              controls: 1,
-              playsinline: 1,
-              rel: 0,
-              modestbranding: 1,
-              fs: 0,
-              enablejsapi: 1,
-              origin: 'https://www.youtube.com'
-            },
             events: {
               onReady: function(ev) {
                 try { ev.target.setPlaybackQuality(preferredQuality); } catch (e) {}
@@ -717,48 +922,5 @@ class YouTubePlayerOverlay(private val appContext: Context) {
 </body>
 </html>
         """.trimIndent()
-    }
-
-    private data class ScreenBounds(
-        val widthPx: Int,
-        val heightPx: Int,
-        val insetTopPx: Int,
-        val insetBottomPx: Int
-    )
-
-    private fun readScreenBounds(): ScreenBounds {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val metrics = windowManager.currentWindowMetrics
-            val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
-                WindowInsets.Type.systemBars()
-            )
-            ScreenBounds(
-                widthPx = metrics.bounds.width(),
-                heightPx = metrics.bounds.height(),
-                insetTopPx = insets.top,
-                insetBottomPx = insets.bottom
-            )
-        } else {
-            val dm = appContext.resources.displayMetrics
-            ScreenBounds(
-                widthPx = dm.widthPixels,
-                heightPx = dm.heightPixels,
-                insetTopPx = 0,
-                insetBottomPx = 0
-            )
-        }
-    }
-
-    private fun clamp(value: Int, minVal: Int, maxVal: Int): Int {
-        return value.coerceIn(minVal, maxVal.coerceAtLeast(minVal))
-    }
-
-    private fun dp(value: Int): Int {
-        return (value * appContext.resources.displayMetrics.density + 0.5f).toInt()
-    }
-
-    companion object {
-        private const val TAG = "HeYouTubePlayerOverlay"
-        private const val JS_BRIDGE_NAME = "HeYouTubeBridge"
     }
 }

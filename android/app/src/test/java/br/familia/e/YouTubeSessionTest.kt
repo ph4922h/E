@@ -6,6 +6,7 @@ import br.familia.e.youtube.YouTubePhase
 import br.familia.e.youtube.MergedYouTubeSignalResult
 import br.familia.e.youtube.YouTubeProtocol
 import br.familia.e.youtube.YouTubeRemoteCommandKind
+import br.familia.e.youtube.YouTubeEmbedConfig
 import br.familia.e.youtube.YouTubeSessionStateController
 import br.familia.e.youtube.YouTubeSignalDoc
 import org.junit.Assert.assertEquals
@@ -699,4 +700,106 @@ class YouTubeSessionTest {
         assertTrue(oldestEvicted.any { it is YouTubeEffect.ShowAuthPrompt })
     }
 
+
+    @Test
+    fun embedConfigIdentifiesAppOriginAndRefererWithoutSpoofingYouTube() {
+        val origin = YouTubeEmbedConfig.buildPlayerOrigin("br.familia.e")
+        val referer = YouTubeEmbedConfig.buildPlayerReferer("br.familia.e")
+        val pageUrl = YouTubeEmbedConfig.buildPlayerPageUrl("br.familia.e")
+        val headers = YouTubeEmbedConfig.buildLoadHeaders("br.familia.e")
+        val interceptHeaders = YouTubeEmbedConfig.buildInterceptResponseHeaders()
+
+        assertEquals("https://br.familia.e", origin)
+        assertEquals("https://br.familia.e/", referer)
+        assertEquals("https://br.familia.e/youtube-player.html", pageUrl)
+        assertEquals("https://br.familia.e/", headers["Referer"])
+        assertEquals("strict-origin-when-cross-origin", headers["Referrer-Policy"])
+        assertEquals("strict-origin-when-cross-origin", interceptHeaders["Referrer-Policy"])
+
+        // Rejeita origens proibidas / spoofing e volta para o host seguro do app
+        assertEquals("br.familia.e", YouTubeEmbedConfig.resolveAppHost("www.youtube.com"))
+        assertEquals("br.familia.e", YouTubeEmbedConfig.resolveAppHost("about:blank"))
+        assertEquals("br.familia.e", YouTubeEmbedConfig.resolveAppHost("localhost"))
+        assertEquals("br.familia.e", YouTubeEmbedConfig.resolveAppHost(""))
+    }
+
+    @Test
+    fun embedHtmlAndUrlSetReferrerPolicyOriginAndKeepNativePipDisabled() {
+        val embedUrl = YouTubeEmbedConfig.buildOfficialEmbedUrl(validVideoId, "br.familia.e")
+        assertTrue(embedUrl.startsWith("https://www.youtube.com/embed/$validVideoId?"))
+        assertTrue(embedUrl.contains("enablejsapi=1"))
+        assertTrue(embedUrl.contains("playsinline=1"))
+        assertTrue(embedUrl.contains("fs=0"))
+        assertTrue(embedUrl.contains("origin=https%3A%2F%2Fbr.familia.e"))
+        assertTrue(embedUrl.contains("widget_referrer=https%3A%2F%2Fbr.familia.e%2F"))
+        assertFalse(embedUrl.contains("origin=https%3A%2F%2Fwww.youtube.com"))
+
+        val html = YouTubeEmbedConfig.buildOfficialIframeHtml(validVideoId, "hd1080", "br.familia.e")
+        assertTrue(html.contains("<meta name=\"referrer\" content=\"strict-origin-when-cross-origin\" />"))
+        assertTrue(html.contains("iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin')"))
+        assertTrue(html.contains("iframe.setAttribute('allow', 'autoplay; encrypted-media')"))
+        assertTrue(html.contains("data-youtube-pip-disabled"))
+        assertTrue(html.contains("new YT.Player('player'"))
+        assertFalse(html.contains("allowfullscreen"))
+        assertFalse(html.contains("picture-in-picture"))
+        assertFalse(html.contains("origin: 'https://www.youtube.com'"))
+    }
+
+    @Test
+    fun navigationAllowlistRestrictsMainFrameToPlayerPageAndAllowsYouTubeSubframes() {
+        assertTrue(
+            YouTubeEmbedConfig.isAllowedNavigation(
+                scheme = "https",
+                host = "br.familia.e",
+                path = "/youtube-player.html",
+                isForMainFrame = true,
+                packageName = "br.familia.e"
+            )
+        )
+        assertFalse(
+            YouTubeEmbedConfig.isAllowedNavigation(
+                scheme = "https",
+                host = "www.youtube.com",
+                path = "/watch",
+                isForMainFrame = true,
+                packageName = "br.familia.e"
+            )
+        )
+        assertFalse(
+            YouTubeEmbedConfig.isAllowedNavigation(
+                scheme = "file",
+                host = "",
+                path = "/data/local/tmp/x.html",
+                isForMainFrame = true,
+                packageName = "br.familia.e"
+            )
+        )
+        assertTrue(
+            YouTubeEmbedConfig.isAllowedNavigation(
+                scheme = "https",
+                host = "www.youtube.com",
+                path = "/embed/dQw4w9WgXcQ",
+                isForMainFrame = false,
+                packageName = "br.familia.e"
+            )
+        )
+        assertTrue(
+            YouTubeEmbedConfig.isAllowedNavigation(
+                scheme = "https",
+                host = "consent.youtube.com",
+                path = "/m",
+                isForMainFrame = false,
+                packageName = "br.familia.e"
+            )
+        )
+        assertFalse(
+            YouTubeEmbedConfig.isAllowedNavigation(
+                scheme = "https",
+                host = "evil.example.com",
+                path = "/",
+                isForMainFrame = false,
+                packageName = "br.familia.e"
+            )
+        )
+    }
 }
