@@ -95,9 +95,12 @@ class YouTubePlayerOverlay(private val appContext: Context) {
         videoTitle: String?,
         preferredQuality: String,
         listener: Listener,
-        onShowFailed: () -> Unit = {}
+        onShowFailed: () -> Unit = {},
+        videoUrl: String? = null
     ) {
-        if (!YouTubeProtocol.isValidVideoId(videoId)) {
+        val listId = YouTubeProtocol.extractListId(videoUrl)
+        val listIndexZeroBased = (YouTubeProtocol.extractListIndex(videoUrl) ?: 0) - 1
+        if (!YouTubeProtocol.isValidVideoId(videoId) && listId == null) {
             listener.onPlayerError("invalid_video_id", "O identificador deste vídeo é inválido.")
             return
         }
@@ -198,7 +201,7 @@ class YouTubePlayerOverlay(private val appContext: Context) {
                     videoHeight
                 )
             }
-            val wv = createHardenedYouTubeWebView(sessionId, videoId, preferredQuality)
+            val wv = createHardenedYouTubeWebView(sessionId, videoId, preferredQuality, listId, listIndexZeroBased)
             host.addView(
                 wv,
                 FrameLayout.LayoutParams(
@@ -472,7 +475,9 @@ class YouTubePlayerOverlay(private val appContext: Context) {
     private fun createHardenedYouTubeWebView(
         sessionId: String,
         videoId: String,
-        preferredQuality: String
+        preferredQuality: String,
+        listId: String? = null,
+        listIndexZeroBased: Int = -1
     ): WebView {
         val packageName = appContext.packageName
         val playerOrigin = YouTubeEmbedConfig.buildPlayerOrigin(packageName)
@@ -482,7 +487,9 @@ class YouTubePlayerOverlay(private val appContext: Context) {
             videoId = videoId,
             preferredQuality = preferredQuality,
             packageName = packageName,
-            bridgeName = JS_BRIDGE_NAME
+            bridgeName = JS_BRIDGE_NAME,
+            listId = listId,
+            listIndexZeroBased = listIndexZeroBased
         )
         val observedRefererUrls = Collections.synchronizedSet(LinkedHashSet<String>())
 
@@ -929,9 +936,14 @@ internal object YouTubeEmbedConfig {
         videoId: String,
         preferredQuality: String,
         packageName: String?,
-        bridgeName: String = "HeYouTubeBridge"
+        bridgeName: String = "HeYouTubeBridge",
+        listId: String? = null,
+        listIndexZeroBased: Int = -1
     ): String {
         val safeId = videoId.trim().takeIf { YouTubeProtocol.isValidVideoId(it) } ?: ""
+        val safeListId = listId?.trim()?.takeIf { Regex("^[A-Za-z0-9_-]{2,64}$").matches(it) } ?: ""
+        val safeListIdx = if (listIndexZeroBased >= 0) listIndexZeroBased else -1
+        val topLevelVideoIdLine = if (safeListId.isEmpty() && safeId.isNotEmpty()) "            videoId: '$safeId',\n" else ""
         val safeQuality = preferredQuality.trim().replace(Regex("[^a-zA-Z0-9_]"), "")
             .ifEmpty { YouTubeProtocol.PREFERRED_QUALITY }
         val safeBridge = bridgeName.trim().replace(Regex("[^a-zA-Z0-9_]"), "")
@@ -957,6 +969,10 @@ internal object YouTubeEmbedConfig {
       var suppressUntilMs = 0;
       var progressTimer = null;
       var preferredQuality = '$safeQuality';
+      var videoId = '$safeId';
+      var listId = '$safeListId';
+      var listIndexZeroBased = $safeListIdx;
+      var playlistPositioned = false;
       var playerOrigin = '$playerOrigin';
       var playerReferer = '$playerReferer';
 
@@ -1078,25 +1094,44 @@ internal object YouTubeEmbedConfig {
 
       window.onYouTubeIframeAPIReady = function() {
         try {
-          player = new YT.Player('player', {
+          var pVars = {
+            autoplay: 0,
+            controls: 1,
+            playsinline: 1,
+            rel: 0,
+            modestbranding: 1,
+            fs: 0,
+            enablejsapi: 1,
+            origin: playerOrigin,
+            widget_referrer: playerReferer
+          };
+          if (listId) {
+            pVars.listType = 'playlist';
+            pVars.list = listId;
+            if (listIndexZeroBased >= 0) {
+              pVars.index = listIndexZeroBased;
+            }
+          }
+          var pConfig = {
             width: '100%',
             height: '100%',
-            videoId: '$safeId',
-            playerVars: {
-              autoplay: 0,
-              controls: 1,
-              playsinline: 1,
-              rel: 0,
-              modestbranding: 1,
-              fs: 0,
-              enablejsapi: 1,
-              origin: playerOrigin,
-              widget_referrer: playerReferer
-            },
+$topLevelVideoIdLine            playerVars: pVars,
             events: {
               onReady: function(ev) {
                 enforceIframeAttributes();
                 emitDiag('player_ready');
+                try {
+                  if (listId && videoId && listIndexZeroBased < 0 && !playlistPositioned) {
+                    var pl = ev.target.getPlaylist && ev.target.getPlaylist();
+                    if (pl && pl.length) {
+                      var foundIdx = pl.indexOf(videoId);
+                      if (foundIdx > 0 && ev.target.cuePlaylist) {
+                        playlistPositioned = true;
+                        ev.target.cuePlaylist({ listType: 'playlist', list: listId, index: foundIdx });
+                      }
+                    }
+                  }
+                } catch (e) {}
                 try { ev.target.setPlaybackQuality(preferredQuality); } catch (e) {}
                 var q = '';
                 try { q = ev.target.getPlaybackQuality() || preferredQuality; } catch (e) { q = preferredQuality; }
@@ -1122,6 +1157,16 @@ internal object YouTubeEmbedConfig {
                   emit({ event: 'play', positionSec: pos });
                 } else if (ev.data === 2) {
                   emit({ event: 'pause', positionSec: pos });
+                } else if (ev.data === 0) {
+                  if (listId && player && typeof player.nextVideo === 'function') {
+                    try {
+                      var plArr = player.getPlaylist ? player.getPlaylist() : null;
+                      var plIdx = player.getPlaylistIndex ? player.getPlaylistIndex() : -1;
+                      if (!plArr || !plArr.length || plIdx < 0 || plIdx + 1 < plArr.length) {
+                        player.nextVideo();
+                      }
+                    } catch (e) { try { player.nextVideo(); } catch (e2) {} }
+                  }
                 }
               },
               onPlaybackQualityChange: function(ev) {
@@ -1137,7 +1182,8 @@ internal object YouTubeEmbedConfig {
                 });
               }
             }
-          });
+          };
+          player = new YT.Player('player', pConfig);
           enforceIframeAttributes();
           emitDiag('player_created');
         } catch (err) {

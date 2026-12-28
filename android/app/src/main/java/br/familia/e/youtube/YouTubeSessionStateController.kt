@@ -67,7 +67,8 @@ sealed class YouTubeEffect {
         val sessionId: String,
         val videoId: String,
         val videoTitle: String?,
-        val preferredQuality: String
+        val preferredQuality: String,
+        val videoUrl: String? = null
     ) : YouTubeEffect()
     object ClosePlayer : YouTubeEffect()
     data class ApplyRemoteCommand(val command: YouTubeRemoteCommand) : YouTubeEffect()
@@ -443,7 +444,8 @@ class YouTubeSessionStateController {
                             sessionId = openSessionId,
                             videoId = openVideoId,
                             videoTitle = uiState.videoTitle,
-                            preferredQuality = YouTubeProtocol.PREFERRED_QUALITY
+                            preferredQuality = YouTubeProtocol.PREFERRED_QUALITY,
+                            videoUrl = uiState.videoUrl
                         )
                     )
                 }
@@ -763,7 +765,8 @@ class YouTubeSessionStateController {
                 sessionId = nextSessionId,
                 videoId = videoId,
                 videoTitle = uiState.videoTitle,
-                preferredQuality = YouTubeProtocol.PREFERRED_QUALITY
+                preferredQuality = YouTubeProtocol.PREFERRED_QUALITY,
+                videoUrl = uiState.videoUrl
             )
         )
         return effects

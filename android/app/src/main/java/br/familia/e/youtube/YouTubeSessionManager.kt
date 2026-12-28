@@ -394,6 +394,7 @@ class YouTubeSessionManager(
             videoId = effect.videoId,
             videoTitle = effect.videoTitle,
             preferredQuality = effect.preferredQuality,
+            videoUrl = effect.videoUrl,
             listener = listener,
             onShowFailed = {
                 cancelReadyTimeout()

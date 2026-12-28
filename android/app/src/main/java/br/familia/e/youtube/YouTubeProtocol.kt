@@ -84,9 +84,26 @@ object YouTubeProtocol {
 
     val VIDEO_ID_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
 
+    private val LIST_ID_REGEX = Regex("^[A-Za-z0-9_-]{2,64}$")
+    private val LIST_PARAM_REGEX = Regex("[?&]list=([A-Za-z0-9_-]{2,64})")
+    private val INDEX_PARAM_REGEX = Regex("[?&]index=([0-9]{1,5})")
+
     fun isValidVideoId(videoId: String?): Boolean {
         val clean = videoId?.trim() ?: return false
         return VIDEO_ID_REGEX.matches(clean)
+    }
+
+    fun extractListId(rawUrl: String?): String? {
+        val clean = rawUrl?.trim() ?: return null
+        val candidate = LIST_PARAM_REGEX.find(clean)?.groupValues?.getOrNull(1) ?: return null
+        return candidate.takeIf { LIST_ID_REGEX.matches(it) }
+    }
+
+    fun extractListIndex(rawUrl: String?): Int? {
+        val clean = rawUrl?.trim() ?: return null
+        val raw = INDEX_PARAM_REGEX.find(clean)?.groupValues?.getOrNull(1) ?: return null
+        val parsed = raw.toIntOrNull() ?: return null
+        return parsed.takeIf { it in 1..10000 }
     }
 
     fun buildOfficialWatchUrl(videoId: String): String {
