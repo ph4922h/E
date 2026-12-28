@@ -7,6 +7,7 @@ import br.familia.e.youtube.MergedYouTubeSignalResult
 import br.familia.e.youtube.YouTubeProtocol
 import br.familia.e.youtube.YouTubeRemoteCommandKind
 import br.familia.e.youtube.YouTubeEmbedConfig
+import br.familia.e.youtube.YouTubeErrorSource
 import br.familia.e.youtube.YouTubeSessionStateController
 import br.familia.e.youtube.YouTubeSignalDoc
 import org.junit.Assert.assertEquals
@@ -666,11 +667,20 @@ class YouTubeSessionTest {
     }
 
     @Test
-    fun iframeErrorMappingIncludes152And153AsEmbedRestricted() {
-        assertEquals("embed_restricted", YouTubeProtocol.mapIFrameError(101).first)
-        assertEquals("embed_restricted", YouTubeProtocol.mapIFrameError(150).first)
-        assertEquals("embed_restricted", YouTubeProtocol.mapIFrameError(152).first)
-        assertEquals("embed_restricted", YouTubeProtocol.mapIFrameError(153).first)
+    fun iframeErrorMappingSeparates152And153From101And150() {
+        val err101 = YouTubeProtocol.mapIFrameError(101)
+        val err150 = YouTubeProtocol.mapIFrameError(150)
+        val err152 = YouTubeProtocol.mapIFrameError(152)
+        val err153 = YouTubeProtocol.mapIFrameError(153)
+
+        assertEquals(YouTubeProtocol.ERROR_CODE_EMBED_RESTRICTED, err101.first)
+        assertEquals(YouTubeProtocol.ERROR_CODE_EMBED_RESTRICTED, err150.first)
+        assertEquals(YouTubeProtocol.ERROR_CODE_EMBED_UNAVAILABLE_152, err152.first)
+        assertEquals(YouTubeProtocol.ERROR_CODE_EMBED_REFERRER_153, err153.first)
+        assertTrue(err152.second.contains("152"))
+        assertTrue(err153.second.contains("153"))
+        assertFalse(err152.second.contains("proprietário"))
+        assertFalse(err153.second.contains("proprietário"))
     }
 
     @Test
@@ -736,11 +746,20 @@ class YouTubeSessionTest {
 
         val html = YouTubeEmbedConfig.buildOfficialIframeHtml(validVideoId, "hd1080", "br.familia.e")
         assertTrue(html.contains("<meta name=\"referrer\" content=\"strict-origin-when-cross-origin\" />"))
+        assertTrue(html.contains("<div id=\"player\" data-youtube-pip-disabled=\"true\"></div>"))
+        assertFalse(html.contains("document.createElement('iframe')"))
+        assertTrue(html.contains("new YT.Player('player'"))
+        assertTrue(html.contains("videoId: '$validVideoId'"))
+        assertTrue(html.contains("origin: playerOrigin"))
+        assertTrue(html.contains("widget_referrer: playerReferer"))
+        assertTrue(html.contains("var playerOrigin = 'https://br.familia.e'"))
+        assertTrue(html.contains("var playerReferer = 'https://br.familia.e/'"))
         assertTrue(html.contains("iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin')"))
         assertTrue(html.contains("iframe.setAttribute('allow', 'autoplay; encrypted-media')"))
-        assertTrue(html.contains("data-youtube-pip-disabled"))
-        assertTrue(html.contains("new YT.Player('player'"))
-        assertFalse(html.contains("allowfullscreen"))
+        assertTrue(html.contains("iframe.removeAttribute('allowfullscreen')"))
+        assertTrue(html.contains("emitDiag('boot')"))
+        assertTrue(html.contains("emitDiag('player_created')"))
+        assertTrue(html.contains("emitDiag('player_ready')"))
         assertFalse(html.contains("picture-in-picture"))
         assertFalse(html.contains("origin: 'https://www.youtube.com'"))
     }
@@ -801,5 +820,114 @@ class YouTubeSessionTest {
                 packageName = "br.familia.e"
             )
         )
+    }
+
+    @Test
+    fun errorSourceDistinguishesLocalERemoteHAuthAndTimeout() {
+        val now = 1_000_000L
+
+        // 1. Erro local do WebView em E -> LOCAL_E
+        val ctrlLocal = YouTubeSessionStateController()
+        ctrlLocal.onIncomingSignal(makeAuthRequest(reqId = "yt_req_src_e", nowMs = now), eUid, now)
+        ctrlLocal.respondToAuth(true, eUid, now + 500L)
+        ctrlLocal.onLocalPlayerError(eUid, YouTubeProtocol.ERROR_CODE_EMBED_REFERRER_153, "Referer inválido", now + 1_000L)
+        assertEquals(YouTubeErrorSource.LOCAL_E, ctrlLocal.uiState.errorSource)
+
+        // 2. Erro remoto enviado por H -> REMOTE_H
+        val ctrlRemote = YouTubeSessionStateController()
+        ctrlRemote.onIncomingSignal(makeAuthRequest(reqId = "yt_req_src_h", nowMs = now), eUid, now)
+        val accept = ctrlRemote.respondToAuth(true, eUid, now + 500L)
+            .filterIsInstance<YouTubeEffect.WriteSignal>().single().payload
+        ctrlRemote.onIncomingSignal(
+            accept.copy(
+                status = YouTubeProtocol.STATUS_ERROR,
+                originUid = hUid,
+                actionSeq = 10L,
+                errorCode = YouTubeProtocol.ERROR_CODE_EMBED_UNAVAILABLE_152,
+                errorMessage = "Falha 152 em H"
+            ),
+            eUid,
+            now + 1_200L
+        )
+        assertEquals(YouTubeErrorSource.REMOTE_H, ctrlRemote.uiState.errorSource)
+
+        // 3. Falha de autorização -> AUTH
+        assertEquals(
+            YouTubeErrorSource.AUTH,
+            YouTubeProtocol.classifyErrorSource("auth_unavailable", hUid, eUid, YouTubePhase.ERROR)
+        )
+        val ctrlReject = YouTubeSessionStateController()
+        ctrlReject.onIncomingSignal(makeAuthRequest(reqId = "yt_req_src_rej", nowMs = now), eUid, now)
+        ctrlReject.respondToAuth(false, eUid, now + 500L)
+        assertEquals(YouTubeErrorSource.AUTH, ctrlReject.uiState.errorSource)
+
+        // 4. Timeout de autorização e preparação -> TIMEOUT
+        val ctrlAuthTo = YouTubeSessionStateController()
+        ctrlAuthTo.onIncomingSignal(makeAuthRequest(reqId = "yt_req_src_ato", nowMs = now), eUid, now)
+        ctrlAuthTo.onAuthTick(eUid, now + YouTubeProtocol.AUTH_TIMEOUT_MS + 100L)
+        assertEquals(YouTubeErrorSource.TIMEOUT, ctrlAuthTo.uiState.errorSource)
+
+        val ctrlPrepLocalTo = YouTubeSessionStateController()
+        ctrlPrepLocalTo.onIncomingSignal(makeAuthRequest(reqId = "yt_req_src_pto1", nowMs = now), eUid, now)
+        ctrlPrepLocalTo.respondToAuth(true, eUid, now + 500L)
+        ctrlPrepLocalTo.onPreparingTimeout(eUid, now + 16_000L)
+        assertEquals(YouTubeProtocol.ERROR_CODE_API_LOAD_FAILED, ctrlPrepLocalTo.uiState.errorCode)
+        assertEquals(YouTubeErrorSource.TIMEOUT, ctrlPrepLocalTo.uiState.errorSource)
+
+        val ctrlPrepRemoteTo = YouTubeSessionStateController()
+        ctrlPrepRemoteTo.onIncomingSignal(makeAuthRequest(reqId = "yt_req_src_pto2", nowMs = now), eUid, now)
+        ctrlPrepRemoteTo.respondToAuth(true, eUid, now + 500L)
+        ctrlPrepRemoteTo.onLocalPlayerReady(eUid, "hd1080", now + 1_000L)
+        ctrlPrepRemoteTo.onPreparingTimeout(eUid, now + 16_000L)
+        assertEquals(YouTubeProtocol.ERROR_CODE_PREPARING_TIMEOUT, ctrlPrepRemoteTo.uiState.errorCode)
+        assertEquals(YouTubeErrorSource.TIMEOUT, ctrlPrepRemoteTo.uiState.errorSource)
+    }
+
+    @Test
+    fun diagnosticHelpersSanitizeUrlsAndFormatRefererConsoleAndHttpLogs() {
+        assertEquals(
+            "https://www.youtube.com/embed/$validVideoId",
+            YouTubeEmbedConfig.sanitizeDiagnosticUrl("https://www.youtube.com/embed/$validVideoId?token=secret#frag")
+        )
+        assertEquals(
+            "https://br.familia.e/",
+            YouTubeEmbedConfig.extractRefererHeader(mapOf("referer" to "https://br.familia.e/"))
+        )
+        assertNull(YouTubeEmbedConfig.extractRefererHeader(mapOf("Accept" to "text/html")))
+        assertTrue(YouTubeEmbedConfig.shouldLogRequestReferer("www.youtube.com", "/iframe_api"))
+        assertTrue(YouTubeEmbedConfig.shouldLogRequestReferer("www.youtube.com", "/embed/$validVideoId"))
+        assertFalse(YouTubeEmbedConfig.shouldLogRequestReferer("example.com", "/other"))
+
+        val httpLog = YouTubeEmbedConfig.formatHttpErrorDiagnostic(
+            rawUrl = "https://www.youtube.com/embed/$validVideoId?secret=1",
+            statusCode = 403,
+            reasonPhrase = "Forbidden",
+            isForMainFrame = false,
+            referer = "https://br.familia.e/"
+        )
+        assertTrue(httpLog.contains("status=403"))
+        assertTrue(httpLog.contains("referer=https://br.familia.e/"))
+        assertFalse(httpLog.contains("secret=1"))
+
+        val consoleLog = YouTubeEmbedConfig.formatConsoleDiagnostic(
+            level = "ERROR",
+            sourceId = "https://br.familia.e/youtube-player.html?foo=bar",
+            lineNumber = 42,
+            message = "Player error test"
+        )
+        assertTrue(consoleLog.contains("level=ERROR"))
+        assertTrue(consoleLog.contains("br.familia.e/youtube-player.html:42"))
+        assertFalse(consoleLog.contains("foo=bar"))
+
+        val iframeErrLog = YouTubeEmbedConfig.formatIframeErrorDiagnostic(
+            rawCode = 153,
+            mappedCode = YouTubeProtocol.ERROR_CODE_EMBED_REFERRER_153,
+            docReferrer = "",
+            iframeReferrerPolicy = "strict-origin-when-cross-origin",
+            userAgent = "Mozilla/5.0 (Linux; Android 14; wv)"
+        )
+        assertTrue(iframeErrLog.contains("rawCode=153"))
+        assertTrue(iframeErrLog.contains("docReferrer=<ausente>"))
+        assertTrue(iframeErrLog.contains("wv"))
     }
 }

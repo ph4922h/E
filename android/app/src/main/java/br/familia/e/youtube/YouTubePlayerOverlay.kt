@@ -20,6 +20,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -34,8 +35,8 @@ import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONObject
-import java.io.ByteArrayInputStream
 import java.net.URLEncoder
+import java.util.Collections
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -474,15 +475,16 @@ class YouTubePlayerOverlay(private val appContext: Context) {
         preferredQuality: String
     ): WebView {
         val packageName = appContext.packageName
-        val appHost = YouTubeEmbedConfig.resolveAppHost(packageName)
-        val playerPageUrl = YouTubeEmbedConfig.buildPlayerPageUrl(packageName)
-        val htmlBytes = YouTubeEmbedConfig.buildOfficialIframeHtml(
+        val playerOrigin = YouTubeEmbedConfig.buildPlayerOrigin(packageName)
+        val baseUrl = YouTubeEmbedConfig.buildPlayerReferer(packageName)
+        val historyUrl = YouTubeEmbedConfig.buildPlayerPageUrl(packageName)
+        val html = YouTubeEmbedConfig.buildOfficialIframeHtml(
             videoId = videoId,
             preferredQuality = preferredQuality,
             packageName = packageName,
             bridgeName = JS_BRIDGE_NAME
-        ).toByteArray(Charsets.UTF_8)
-        val interceptHeaders = YouTubeEmbedConfig.buildInterceptResponseHeaders()
+        )
+        val observedRefererUrls = Collections.synchronizedSet(LinkedHashSet<String>())
 
         val wv = WebView(appContext)
         wv.setBackgroundColor(Color.BLACK)
@@ -505,10 +507,35 @@ class YouTubePlayerOverlay(private val appContext: Context) {
             loadWithOverviewMode = true
             useWideViewPort = true
         }
+        val realUserAgent = runCatching { wv.settings.userAgentString.orEmpty() }.getOrDefault("")
+        Log.i(
+            TAG,
+            "YT WebView init | session=$sessionId video=$videoId baseUrl=$baseUrl historyUrl=$historyUrl " +
+                "origin=$playerOrigin widgetReferrer=$baseUrl referrerPolicy=${YouTubeEmbedConfig.REFERRER_POLICY_VALUE} " +
+                "ua=$realUserAgent"
+        )
+
         wv.webChromeClient = object : WebChromeClient() {
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
                 // Bloqueia tela cheia nativa / PiP automático do WebView
                 callback?.onCustomViewHidden()
+            }
+
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                if (consoleMessage != null) {
+                    val diag = YouTubeEmbedConfig.formatConsoleDiagnostic(
+                        level = consoleMessage.messageLevel()?.name,
+                        sourceId = consoleMessage.sourceId(),
+                        lineNumber = consoleMessage.lineNumber(),
+                        message = consoleMessage.message()
+                    )
+                    when (consoleMessage.messageLevel()) {
+                        ConsoleMessage.MessageLevel.ERROR -> Log.e(TAG, diag)
+                        ConsoleMessage.MessageLevel.WARNING -> Log.w(TAG, diag)
+                        else -> Log.d(TAG, diag)
+                    }
+                }
+                return true
             }
         }
         wv.webViewClient = object : WebViewClient() {
@@ -517,29 +544,30 @@ class YouTubePlayerOverlay(private val appContext: Context) {
                 request: WebResourceRequest?
             ): WebResourceResponse? {
                 val uri = request?.url ?: return null
-                if (uri.scheme.equals("https", ignoreCase = true) &&
-                    uri.host.equals(appHost, ignoreCase = true)
-                ) {
-                    return if (uri.path == YouTubeEmbedConfig.PLAYER_PAGE_PATH) {
-                        WebResourceResponse(
-                            "text/html",
-                            "UTF-8",
-                            200,
-                            "OK",
-                            interceptHeaders,
-                            ByteArrayInputStream(htmlBytes)
-                        )
-                    } else {
-                        WebResourceResponse(
-                            "text/plain",
-                            "UTF-8",
-                            204,
-                            "No Content",
-                            emptyMap(),
-                            ByteArrayInputStream(ByteArray(0))
+                val host = uri.host?.lowercase().orEmpty()
+                val path = uri.path.orEmpty()
+                if (YouTubeEmbedConfig.shouldLogRequestReferer(host, path)) {
+                    val key = "$host$path"
+                    val shouldLog = synchronized(observedRefererUrls) {
+                        if (observedRefererUrls.size < MAX_DIAG_ENTRIES) {
+                            observedRefererUrls.add(key)
+                        } else {
+                            false
+                        }
+                    }
+                    if (shouldLog) {
+                        val referer = YouTubeEmbedConfig.extractRefererHeader(request.requestHeaders)
+                        Log.i(
+                            TAG,
+                            YouTubeEmbedConfig.formatRequestRefererDiagnostic(
+                                rawUrl = uri.toString(),
+                                isForMainFrame = request.isForMainFrame,
+                                referer = referer
+                            )
                         )
                     }
                 }
+                // Sempre retorna null para que o Chromium execute a requisição nativa do YouTube sem interceptação
                 return null
             }
 
@@ -555,8 +583,33 @@ class YouTubePlayerOverlay(private val appContext: Context) {
                     isForMainFrame = request.isForMainFrame,
                     packageName = packageName
                 )
+                if (!allowed) {
+                    Log.w(
+                        TAG,
+                        "YT nav blocked | mainFrame=${request.isForMainFrame} " +
+                            "url=${YouTubeEmbedConfig.sanitizeDiagnosticUrl(uri.toString())}"
+                    )
+                }
                 // Bloqueia navegação externa dentro do player
                 return !allowed
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?
+            ) {
+                val referer = YouTubeEmbedConfig.extractRefererHeader(request?.requestHeaders)
+                Log.w(
+                    TAG,
+                    YouTubeEmbedConfig.formatHttpErrorDiagnostic(
+                        rawUrl = request?.url?.toString(),
+                        statusCode = errorResponse?.statusCode,
+                        reasonPhrase = errorResponse?.reasonPhrase,
+                        isForMainFrame = request?.isForMainFrame == true,
+                        referer = referer
+                    )
+                )
             }
 
             override fun onReceivedError(
@@ -564,23 +617,32 @@ class YouTubePlayerOverlay(private val appContext: Context) {
                 request: WebResourceRequest?,
                 error: WebResourceError?
             ) {
+                val referer = YouTubeEmbedConfig.extractRefererHeader(request?.requestHeaders)
+                Log.w(
+                    TAG,
+                    "YT WebView error | mainFrame=${request?.isForMainFrame == true} " +
+                        "code=${error?.errorCode} desc=${error?.description} " +
+                        "url=${YouTubeEmbedConfig.sanitizeDiagnosticUrl(request?.url?.toString())} " +
+                        "referer=${referer ?: "<ausente>"}"
+                )
                 if (view !== webView || activeSessionId != sessionId) return
                 if (request?.isForMainFrame == true) {
                     currentListener?.onPlayerError(
-                        "api_load_failed",
+                        YouTubeProtocol.ERROR_CODE_API_LOAD_FAILED,
                         "Não foi possível carregar o player oficial do YouTube."
                     )
                 }
             }
         }
-        wv.addJavascriptInterface(YouTubeJsBridge(wv, sessionId), JS_BRIDGE_NAME)
-        wv.loadUrl(playerPageUrl, YouTubeEmbedConfig.buildLoadHeaders(packageName))
+        wv.addJavascriptInterface(YouTubeJsBridge(wv, sessionId, realUserAgent), JS_BRIDGE_NAME)
+        wv.loadDataWithBaseURL(baseUrl, html, "text/html", "UTF-8", historyUrl)
         return wv
     }
 
     private inner class YouTubeJsBridge(
         private val ownerWebView: WebView,
-        private val ownerSessionId: String
+        private val ownerSessionId: String,
+        private val realUserAgent: String
     ) {
         @JavascriptInterface
         fun onEvent(rawJson: String) {
@@ -590,6 +652,20 @@ class YouTubePlayerOverlay(private val appContext: Context) {
                 if (webView !== ownerWebView || activeSessionId != ownerSessionId) return@post
                 val cb = currentListener ?: return@post
                 when (event) {
+                    "diag" -> {
+                        Log.i(
+                            TAG,
+                            "YT JS diag | stage=${json.optString("stage")} " +
+                                "origin=${json.optString("locationOrigin")} " +
+                                "href=${YouTubeEmbedConfig.sanitizeDiagnosticUrl(json.optString("locationHref"))} " +
+                                "docReferrer=${json.optString("docReferrer").ifBlank { "<ausente>" }} " +
+                                "metaReferrer=${json.optString("metaReferrer")} " +
+                                "iframeTag=${json.optString("iframeTag")} " +
+                                "iframeSrc=${YouTubeEmbedConfig.sanitizeDiagnosticUrl(json.optString("iframeSrc"))} " +
+                                "iframeReferrerPolicy=${json.optString("iframeReferrerPolicy")} " +
+                                "iframeAllow=${json.optString("iframeAllow")}"
+                        )
+                    }
                     "ready" -> cb.onPlayerReady(json.optString("quality").takeIf { it.isNotBlank() })
                     "play" -> cb.onLocalPlay(json.optDouble("positionSec", 0.0))
                     "pause" -> cb.onLocalPause(json.optDouble("positionSec", 0.0))
@@ -598,13 +674,23 @@ class YouTubePlayerOverlay(private val appContext: Context) {
                     "error" -> {
                         val code = json.optInt("code", -1)
                         val mapped = if (code == -99) {
-                            "api_load_failed" to json.optString(
+                            YouTubeProtocol.ERROR_CODE_API_LOAD_FAILED to json.optString(
                                 "message",
                                 "Não foi possível carregar a API oficial do YouTube."
                             )
                         } else {
                             YouTubeProtocol.mapIFrameError(code)
                         }
+                        Log.e(
+                            TAG,
+                            YouTubeEmbedConfig.formatIframeErrorDiagnostic(
+                                rawCode = code,
+                                mappedCode = mapped.first,
+                                docReferrer = json.optString("docReferrer"),
+                                iframeReferrerPolicy = json.optString("iframeReferrerPolicy"),
+                                userAgent = realUserAgent
+                            )
+                        )
                         cb.onPlayerError(mapped.first, mapped.second)
                     }
                 }
@@ -662,6 +748,7 @@ class YouTubePlayerOverlay(private val appContext: Context) {
     companion object {
         private const val TAG = "HeYouTubePlayerOverlay"
         private const val JS_BRIDGE_NAME = "HeYouTubeBridge"
+        private const val MAX_DIAG_ENTRIES = 32
     }
 }
 
@@ -670,6 +757,7 @@ internal object YouTubeEmbedConfig {
     const val PLAYER_PAGE_PATH = "/youtube-player.html"
     const val REFERRER_POLICY_HEADER = "Referrer-Policy"
     const val REFERRER_POLICY_VALUE = "strict-origin-when-cross-origin"
+    private const val MAX_LOG_TEXT_LENGTH = 500
 
     private val HOST_REGEX = Regex("^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$")
     private val ALLOWED_SUBFRAME_HOSTS = setOf(
@@ -682,6 +770,14 @@ internal object YouTubeEmbedConfig {
         "consent.google.com",
         "accounts.youtube.com",
         "accounts.google.com"
+    )
+    private val DIAGNOSTIC_REFERER_HOSTS = setOf(
+        "www.youtube.com",
+        "youtube.com",
+        "m.youtube.com",
+        "www.youtube-nocookie.com",
+        "youtube-nocookie.com",
+        "consent.youtube.com"
     )
 
     fun resolveAppHost(packageName: String?): String {
@@ -746,24 +842,102 @@ internal object YouTubeEmbedConfig {
         val normalizedPath = path.orEmpty()
         if (normalizedScheme != "https") return false
         if (isForMainFrame) {
-            return normalizedHost == resolveAppHost(packageName) && normalizedPath == PLAYER_PAGE_PATH
+            return normalizedHost == resolveAppHost(packageName) &&
+                (normalizedPath == PLAYER_PAGE_PATH || normalizedPath == "/" || normalizedPath.isEmpty())
         }
         return normalizedHost in ALLOWED_SUBFRAME_HOSTS
     }
 
+    fun shouldLogRequestReferer(host: String?, path: String?): Boolean {
+        val normalizedHost = host?.lowercase().orEmpty()
+        val normalizedPath = path.orEmpty()
+        if (normalizedHost !in DIAGNOSTIC_REFERER_HOSTS) return false
+        return normalizedPath.startsWith("/iframe_api") ||
+            normalizedPath.startsWith("/embed/") ||
+            normalizedPath.startsWith("/youtubei/") ||
+            normalizedPath.startsWith("/s/player/")
+    }
+
+    fun extractRefererHeader(headers: Map<String, String>?): String? {
+        if (headers.isNullOrEmpty()) return null
+        return headers.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }
+            ?.value?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun sanitizeDiagnosticUrl(rawUrl: String?): String {
+        val value = rawUrl?.trim().orEmpty()
+        if (value.isEmpty()) return ""
+        val withoutHash = value.substringBefore('#')
+        return withoutHash.substringBefore('?').take(MAX_LOG_TEXT_LENGTH)
+    }
+
+    fun formatRequestRefererDiagnostic(
+        rawUrl: String?,
+        isForMainFrame: Boolean,
+        referer: String?
+    ): String {
+        val cleanUrl = sanitizeDiagnosticUrl(rawUrl)
+        val cleanRef = referer?.takeIf { it.isNotBlank() } ?: "<ausente>"
+        return "YT req | mainFrame=$isForMainFrame url=$cleanUrl referer=$cleanRef"
+    }
+
+    fun formatHttpErrorDiagnostic(
+        rawUrl: String?,
+        statusCode: Int?,
+        reasonPhrase: String?,
+        isForMainFrame: Boolean,
+        referer: String?
+    ): String {
+        val cleanUrl = sanitizeDiagnosticUrl(rawUrl)
+        val cleanRef = referer?.takeIf { it.isNotBlank() } ?: "<ausente>"
+        val cleanReason = reasonPhrase?.trim()?.take(120).orEmpty()
+        return "YT HTTP error | status=${statusCode ?: -1} reason=$cleanReason mainFrame=$isForMainFrame url=$cleanUrl referer=$cleanRef"
+    }
+
+    fun formatConsoleDiagnostic(
+        level: String?,
+        sourceId: String?,
+        lineNumber: Int,
+        message: String?
+    ): String {
+        val cleanSource = sanitizeDiagnosticUrl(sourceId)
+        val cleanMsg = message?.replace('\n', ' ')?.take(MAX_LOG_TEXT_LENGTH).orEmpty()
+        return "YT JS console | level=${level ?: "LOG"} src=$cleanSource:$lineNumber msg=$cleanMsg"
+    }
+
+    fun formatIframeErrorDiagnostic(
+        rawCode: Int,
+        mappedCode: String,
+        docReferrer: String?,
+        iframeReferrerPolicy: String?,
+        userAgent: String?
+    ): String {
+        val cleanRef = docReferrer?.takeIf { it.isNotBlank() } ?: "<ausente>"
+        val cleanPolicy = iframeReferrerPolicy?.takeIf { it.isNotBlank() } ?: "<ausente>"
+        val cleanUa = userAgent?.take(MAX_LOG_TEXT_LENGTH).orEmpty()
+        return "YT IFrame error | rawCode=$rawCode mapped=$mappedCode docReferrer=$cleanRef iframeReferrerPolicy=$cleanPolicy ua=$cleanUa"
+    }
+
+    /**
+     * HTML oficial do player YouTube IFrame API para carregamento via loadDataWithBaseURL:
+     * - Renderiza <div id="player"> e deixa `new YT.Player('player', ...)` criar o iframe oficial.
+     * - Declara `<meta name="referrer" content="strict-origin-when-cross-origin" />`.
+     * - Preserva `origin` e `widget_referrer` com identidade HTTPS real do aplicativo.
+     * - Mantém PiP nativo/fullscreen permanentemente desativados (`fs=0`, sem `allowfullscreen` nem `picture-in-picture`).
+     */
     fun buildOfficialIframeHtml(
         videoId: String,
         preferredQuality: String,
         packageName: String?,
         bridgeName: String = "HeYouTubeBridge"
     ): String {
+        val safeId = videoId.trim().takeIf { YouTubeProtocol.isValidVideoId(it) } ?: ""
         val safeQuality = preferredQuality.trim().replace(Regex("[^a-zA-Z0-9_]"), "")
             .ifEmpty { YouTubeProtocol.PREFERRED_QUALITY }
         val safeBridge = bridgeName.trim().replace(Regex("[^a-zA-Z0-9_]"), "")
             .ifEmpty { "HeYouTubeBridge" }
-        val embedUrl = buildOfficialEmbedUrl(videoId, packageName)
-            .replace("\\", "")
-            .replace("'", "")
+        val playerOrigin = buildPlayerOrigin(packageName)
+        val playerReferer = buildPlayerReferer(packageName)
         return """
 <!DOCTYPE html>
 <html lang="pt-BR">
@@ -772,18 +946,19 @@ internal object YouTubeEmbedConfig {
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
   <meta name="referrer" content="$REFERRER_POLICY_VALUE" />
   <style>
-    html, body, #player-slot, #player { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; border: 0; display: block; }
+    html, body, #player { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; border: 0; display: block; }
   </style>
 </head>
 <body>
-  <div id="player-slot" data-youtube-pip-disabled="true"></div>
+  <div id="player" data-youtube-pip-disabled="true"></div>
   <script>
     (function() {
       var player = null;
       var suppressUntilMs = 0;
       var progressTimer = null;
       var preferredQuality = '$safeQuality';
-      var embedUrl = '$embedUrl';
+      var playerOrigin = '$playerOrigin';
+      var playerReferer = '$playerReferer';
 
       function emit(payload) {
         try {
@@ -793,6 +968,60 @@ internal object YouTubeEmbedConfig {
         } catch (e) {}
       }
 
+      function readMetaReferrer() {
+        try {
+          var meta = document.querySelector('meta[name="referrer"]');
+          return meta ? (meta.getAttribute('content') || '') : '';
+        } catch (e) {
+          return '';
+        }
+      }
+
+      function getManagedIframe() {
+        try {
+          if (player && typeof player.getIframe === 'function') {
+            var f = player.getIframe();
+            if (f) return f;
+          }
+        } catch (e) {}
+        try {
+          var el = document.getElementById('player');
+          if (el && el.tagName && el.tagName.toUpperCase() === 'IFRAME') return el;
+        } catch (e) {}
+        return null;
+      }
+
+      function enforceIframeAttributes() {
+        var iframe = getManagedIframe();
+        if (!iframe) return null;
+        try {
+          iframe.setAttribute('referrerpolicy', '$REFERRER_POLICY_VALUE');
+          iframe.referrerPolicy = '$REFERRER_POLICY_VALUE';
+          iframe.setAttribute('allow', 'autoplay; encrypted-media');
+          iframe.removeAttribute('allowfullscreen');
+          iframe.setAttribute('data-youtube-pip-disabled', 'true');
+        } catch (e) {}
+        return iframe;
+      }
+
+      function emitDiag(stage) {
+        var iframe = getManagedIframe();
+        emit({
+          event: 'diag',
+          stage: stage,
+          locationOrigin: String(window.location && window.location.origin || ''),
+          locationHref: String(window.location && window.location.href || ''),
+          docReferrer: String(document.referrer || ''),
+          metaReferrer: readMetaReferrer(),
+          iframeTag: iframe ? String(iframe.tagName || '') : '',
+          iframeSrc: iframe ? String(iframe.getAttribute('src') || iframe.src || '') : '',
+          iframeReferrerPolicy: iframe ? String(iframe.getAttribute('referrerpolicy') || '') : '',
+          iframeAllow: iframe ? String(iframe.getAttribute('allow') || '') : ''
+        });
+      }
+
+      emitDiag('boot');
+
       window.__heYtCleanup = function() {
         try {
           if (progressTimer) {
@@ -801,8 +1030,9 @@ internal object YouTubeEmbedConfig {
           }
         } catch (e) {}
         try {
-          var slot = document.getElementById('player-slot');
-          if (slot) slot.innerHTML = '';
+          if (player && typeof player.destroy === 'function') {
+            player.destroy();
+          }
         } catch (e) {}
         player = null;
       };
@@ -848,28 +1078,25 @@ internal object YouTubeEmbedConfig {
 
       window.onYouTubeIframeAPIReady = function() {
         try {
-          var slot = document.getElementById('player-slot');
-          if (!slot) {
-            emit({ event: 'error', code: -99, message: 'Contêiner do player oficial ausente.' });
-            return;
-          }
-          slot.innerHTML = '';
-          var iframe = document.createElement('iframe');
-          iframe.id = 'player';
-          iframe.width = '100%';
-          iframe.height = '100%';
-          iframe.setAttribute('frameborder', '0');
-          iframe.setAttribute('referrerpolicy', '$REFERRER_POLICY_VALUE');
-          iframe.referrerPolicy = '$REFERRER_POLICY_VALUE';
-          iframe.setAttribute('allow', 'autoplay; encrypted-media');
-          iframe.setAttribute('data-youtube-pip-disabled', 'true');
-          iframe.title = 'YouTube Player';
-          iframe.src = embedUrl;
-          slot.appendChild(iframe);
-
           player = new YT.Player('player', {
+            width: '100%',
+            height: '100%',
+            videoId: '$safeId',
+            playerVars: {
+              autoplay: 0,
+              controls: 1,
+              playsinline: 1,
+              rel: 0,
+              modestbranding: 1,
+              fs: 0,
+              enablejsapi: 1,
+              origin: playerOrigin,
+              widget_referrer: playerReferer
+            },
             events: {
               onReady: function(ev) {
+                enforceIframeAttributes();
+                emitDiag('player_ready');
                 try { ev.target.setPlaybackQuality(preferredQuality); } catch (e) {}
                 var q = '';
                 try { q = ev.target.getPlaybackQuality() || preferredQuality; } catch (e) { q = preferredQuality; }
@@ -901,12 +1128,26 @@ internal object YouTubeEmbedConfig {
                 if (ev && ev.data) emit({ event: 'quality', quality: ev.data });
               },
               onError: function(ev) {
-                emit({ event: 'error', code: ev && typeof ev.data === 'number' ? ev.data : -1 });
+                var iframe = getManagedIframe();
+                emit({
+                  event: 'error',
+                  code: ev && typeof ev.data === 'number' ? ev.data : -1,
+                  docReferrer: String(document.referrer || ''),
+                  iframeReferrerPolicy: iframe ? String(iframe.getAttribute('referrerpolicy') || '') : ''
+                });
               }
             }
           });
+          enforceIframeAttributes();
+          emitDiag('player_created');
         } catch (err) {
-          emit({ event: 'error', code: -99, message: 'Falha ao inicializar player oficial do YouTube.' });
+          emit({
+            event: 'error',
+            code: -99,
+            message: 'Falha ao inicializar player oficial do YouTube.',
+            docReferrer: String(document.referrer || ''),
+            iframeReferrerPolicy: ''
+          });
         }
       };
 
@@ -914,7 +1155,13 @@ internal object YouTubeEmbedConfig {
       tag.src = 'https://www.youtube.com/iframe_api';
       tag.async = true;
       tag.onerror = function() {
-        emit({ event: 'error', code: -99, message: 'Falha ao baixar a API oficial do YouTube.' });
+        emit({
+          event: 'error',
+          code: -99,
+          message: 'Falha ao baixar a API oficial do YouTube.',
+          docReferrer: String(document.referrer || ''),
+          iframeReferrerPolicy: ''
+        });
       };
       document.head.appendChild(tag);
     })();

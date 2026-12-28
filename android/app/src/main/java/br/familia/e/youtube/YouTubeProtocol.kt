@@ -419,15 +419,70 @@ object YouTubeProtocol {
         }
     }
 
+    const val ERROR_CODE_INVALID_VIDEO_ID = "invalid_video_id"
+    const val ERROR_CODE_HTML5 = "html5_error"
+    const val ERROR_CODE_VIDEO_NOT_FOUND = "video_not_found"
+    const val ERROR_CODE_EMBED_RESTRICTED = "embed_restricted"
+    const val ERROR_CODE_EMBED_UNAVAILABLE_152 = "embed_unavailable_152"
+    const val ERROR_CODE_EMBED_REFERRER_153 = "embed_referrer_required"
+    const val ERROR_CODE_API_LOAD_FAILED = "api_load_failed"
+    const val ERROR_CODE_PREPARING_TIMEOUT = "preparing_timeout"
+    const val ERROR_CODE_AUTH_TIMEOUT = "auth_timeout"
+    const val ERROR_CODE_OVERLAY_UNAVAILABLE = "overlay_unavailable"
+
+    val AUTH_ERROR_CODES: Set<String> = setOf(
+        "auth_rejected",
+        "auth_expired",
+        "auth_denied",
+        "auth_unavailable",
+        "auth_invalid",
+        "unauthorized"
+    )
+
+    val TIMEOUT_ERROR_CODES: Set<String> = setOf(
+        ERROR_CODE_AUTH_TIMEOUT,
+        ERROR_CODE_PREPARING_TIMEOUT
+    )
+
     fun mapIFrameError(errorCode: Int): Pair<String, String> {
         return when (errorCode) {
-            2 -> "invalid_video_id" to "O identificador deste vídeo é inválido."
-            5 -> "html5_error" to "O player oficial do YouTube não conseguiu reproduzir este vídeo neste dispositivo."
-            100 -> "video_not_found" to "Vídeo não encontrado, privado ou removido no YouTube."
-            101, 150, 152, 153 -> "embed_restricted" to
+            2 -> ERROR_CODE_INVALID_VIDEO_ID to "O identificador deste vídeo é inválido."
+            5 -> ERROR_CODE_HTML5 to "O player oficial do YouTube não conseguiu reproduzir este vídeo neste dispositivo."
+            100 -> ERROR_CODE_VIDEO_NOT_FOUND to "Vídeo não encontrado, privado ou removido no YouTube."
+            101, 150 -> ERROR_CODE_EMBED_RESTRICTED to
                 "O proprietário deste vídeo não permite reprodução incorporada pelo player oficial do YouTube."
-            else -> "yt_err_$errorCode" to "Erro ao carregar o vídeo no player oficial do YouTube."
+            152 -> ERROR_CODE_EMBED_UNAVAILABLE_152 to
+                "O player oficial do YouTube recusou a reprodução incorporada neste WebView (código 152). Verifique a configuração do player incorporado."
+            153 -> ERROR_CODE_EMBED_REFERRER_153 to
+                "Falha de configuração do player incorporado do YouTube: cabeçalho Referer ou origem ausente/inválido (código 153)."
+            else -> "yt_err_$errorCode" to "Erro ao carregar o vídeo no player oficial do YouTube (código $errorCode)."
         }
+    }
+
+    fun classifyErrorSource(
+        errorCode: String?,
+        originUid: String?,
+        myUid: String?,
+        phase: YouTubePhase = YouTubePhase.ERROR,
+        explicitSource: YouTubeErrorSource? = null
+    ): YouTubeErrorSource {
+        if (explicitSource != null) return explicitSource
+        if (errorCode in TIMEOUT_ERROR_CODES || phase == YouTubePhase.EXPIRED) {
+            return YouTubeErrorSource.TIMEOUT
+        }
+        if (errorCode in AUTH_ERROR_CODES || phase == YouTubePhase.REJECTED) {
+            return YouTubeErrorSource.AUTH
+        }
+        if (!originUid.isNullOrBlank() && !myUid.isNullOrBlank() && originUid != myUid) {
+            return YouTubeErrorSource.REMOTE_H
+        }
+        return YouTubeErrorSource.LOCAL_E
+    }
+
+    fun formatErrorMessageWithSource(source: YouTubeErrorSource?, message: String?): String {
+        val clean = message?.trim().orEmpty()
+        if (clean.isEmpty()) return source?.label.orEmpty()
+        return if (source != null) "[${source.label}] $clean" else clean
     }
 
     fun buildDedupeKey(signal: YouTubeSignalDoc): String {
@@ -544,6 +599,13 @@ object YouTubeProtocol {
         }
         return YouTubeSignalEvaluation(YouTubeEvalAction.APPLY, dedupeKey)
     }
+}
+
+enum class YouTubeErrorSource(val label: String) {
+    LOCAL_E("Dispositivo E"),
+    REMOTE_H("Dispositivo H"),
+    AUTH("Autorização"),
+    TIMEOUT("Timeout")
 }
 
 enum class YouTubeEvalAction {

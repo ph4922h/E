@@ -52,6 +52,7 @@ data class YouTubeUiState(
     val actualQuality: String = "auto",
     val errorCode: String? = null,
     val errorMessage: String? = null,
+    val errorSource: YouTubeErrorSource? = null,
     val connectionWarning: String? = null,
     val isAuthPromptVisible: Boolean = false,
     val isPlayerVisible: Boolean = false,
@@ -292,13 +293,14 @@ class YouTubeSessionStateController {
                 lastKnownMaxSeq = max(lastKnownMaxSeq, signal.actionSeq)
                 actionSeq = max(actionSeq, signal.actionSeq)
 
-                return applyValidRemoteSignal(signal, nowMs)
+                return applyValidRemoteSignal(signal, myUid, nowMs)
             }
         }
     }
 
     private fun applyValidRemoteSignal(
         signal: YouTubeSignalDoc,
+        myUid: String,
         nowMs: Long
     ): List<YouTubeEffect> {
         val effects = mutableListOf<YouTubeEffect>()
@@ -344,7 +346,7 @@ class YouTubeSessionStateController {
                     effects.add(YouTubeEffect.ClosePlayer)
                 }
                 uiState.requestId?.let { markRequestHandled(it) }
-                resetInternal(YouTubePhase.REJECTED)
+                resetInternal(YouTubePhase.REJECTED, errorSource = YouTubeErrorSource.AUTH)
                 return effects
             }
 
@@ -355,7 +357,11 @@ class YouTubeSessionStateController {
                     effects.add(YouTubeEffect.ClosePlayer)
                 }
                 uiState.requestId?.let { markRequestHandled(it) }
-                resetInternal(YouTubePhase.EXPIRED, errorMessage = YouTubeProtocol.AUTH_EXPIRED_MESSAGE)
+                resetInternal(
+                    YouTubePhase.EXPIRED,
+                    errorMessage = YouTubeProtocol.AUTH_EXPIRED_MESSAGE,
+                    errorSource = YouTubeErrorSource.TIMEOUT
+                )
                 return effects
             }
 
@@ -365,10 +371,17 @@ class YouTubeSessionStateController {
                     effects.add(YouTubeEffect.CancelAuthNotification)
                 }
                 preparingStartedAtMs = null
+                val source = YouTubeProtocol.classifyErrorSource(
+                    errorCode = signal.errorCode,
+                    originUid = signal.originUid,
+                    myUid = myUid,
+                    phase = YouTubePhase.ERROR
+                )
                 uiState = uiState.copy(
                     phase = YouTubePhase.ERROR,
                     errorCode = signal.errorCode,
                     errorMessage = signal.errorMessage ?: "Erro de reprodução no dispositivo H.",
+                    errorSource = source,
                     isPlaying = false,
                     isAuthPromptVisible = false
                 )
@@ -622,7 +635,11 @@ class YouTubeSessionStateController {
             )
         }
         reqId?.let { markRequestHandled(it) }
-        resetInternal(YouTubePhase.EXPIRED, errorMessage = YouTubeProtocol.AUTH_EXPIRED_MESSAGE)
+        resetInternal(
+            YouTubePhase.EXPIRED,
+            errorMessage = YouTubeProtocol.AUTH_EXPIRED_MESSAGE,
+            errorSource = YouTubeErrorSource.TIMEOUT
+        )
         return effects
     }
 
@@ -641,16 +658,18 @@ class YouTubeSessionStateController {
         return if (!uiState.eReady) {
             onLocalPlayerError(
                 myUid = myUid,
-                code = "api_load_failed",
+                code = YouTubeProtocol.ERROR_CODE_API_LOAD_FAILED,
                 message = "Tempo esgotado ao carregar o player oficial do YouTube.",
-                nowMs = nowMs
+                nowMs = nowMs,
+                explicitSource = YouTubeErrorSource.TIMEOUT
             )
         } else {
             onLocalPlayerError(
                 myUid = myUid,
-                code = "preparing_timeout",
+                code = YouTubeProtocol.ERROR_CODE_PREPARING_TIMEOUT,
                 message = "Tempo esgotado aguardando o player do dispositivo H ficar pronto.",
-                nowMs = nowMs
+                nowMs = nowMs,
+                explicitSource = YouTubeErrorSource.TIMEOUT
             )
         }
     }
@@ -694,13 +713,17 @@ class YouTubeSessionStateController {
                 refTimeMs = nowMs
             )
             effects.add(YouTubeEffect.WriteSignal(rejectPayload))
-            resetInternal(YouTubePhase.REJECTED)
+            resetInternal(YouTubePhase.REJECTED, errorSource = YouTubeErrorSource.AUTH)
             return effects
         }
 
         val videoId = uiState.videoId
         if (!YouTubeProtocol.isValidVideoId(videoId) || videoId == null) {
-            resetInternal(YouTubePhase.ERROR, errorMessage = "Identificador de vídeo inválido.")
+            resetInternal(
+                YouTubePhase.ERROR,
+                errorMessage = "Identificador de vídeo inválido.",
+                errorSource = YouTubeErrorSource.AUTH
+            )
             return effects
         }
 
@@ -714,7 +737,8 @@ class YouTubeSessionStateController {
             isAuthPromptVisible = false,
             isPlayerVisible = true,
             errorCode = null,
-            errorMessage = null
+            errorMessage = null,
+            errorSource = null
         )
 
         effects.add(
@@ -981,19 +1005,28 @@ class YouTubeSessionStateController {
         myUid: String,
         code: String,
         message: String,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        explicitSource: YouTubeErrorSource? = null
     ): List<YouTubeEffect> {
         val reqId = uiState.requestId
         val sesId = uiState.sessionId
         val fUid = fromUid
         val tUid = toUid
         preparingStartedAtMs = null
+        val source = YouTubeProtocol.classifyErrorSource(
+            errorCode = code,
+            originUid = myUid,
+            myUid = myUid,
+            phase = YouTubePhase.ERROR,
+            explicitSource = explicitSource
+        )
         uiState = uiState.copy(
             phase = YouTubePhase.ERROR,
             errorCode = code,
             errorMessage = message,
+            errorSource = source,
             isPlaying = false,
-            isPlayerVisible = if (code == "overlay_unavailable") false else uiState.isPlayerVisible
+            isPlayerVisible = if (code == YouTubeProtocol.ERROR_CODE_OVERLAY_UNAVAILABLE) false else uiState.isPlayerVisible
         )
         if (reqId.isNullOrBlank() || fUid.isNullOrBlank() || tUid.isNullOrBlank()) {
             return emptyList()
@@ -1096,7 +1129,11 @@ class YouTubeSessionStateController {
         return effects
     }
 
-    private fun resetInternal(nextPhase: YouTubePhase, errorMessage: String? = null) {
+    private fun resetInternal(
+        nextPhase: YouTubePhase,
+        errorMessage: String? = null,
+        errorSource: YouTubeErrorSource? = null
+    ) {
         fromUid = null
         toUid = null
         lastAppliedSeq = -1L
@@ -1112,6 +1149,7 @@ class YouTubeSessionStateController {
         uiState = YouTubeUiState(
             phase = nextPhase,
             errorMessage = errorMessage,
+            errorSource = errorSource,
             isCallActive = uiState.isCallActive,
             isScreenShareActive = uiState.isScreenShareActive
         )

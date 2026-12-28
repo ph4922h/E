@@ -84,9 +84,11 @@ class YouTubeSessionManager(
         val effects = stateController.onPreparingTimeout(myUid)
         if (effects.isNotEmpty()) {
             applyEffects(effects)
-            stateController.uiState.errorMessage?.let { msg ->
-                playerOverlay.showError(msg)
-            }
+            val st = stateController.uiState
+            Log.w(
+                TAG,
+                "YouTube preparing timeout | source=${st.errorSource?.name} code=${st.errorCode} msg=${st.errorMessage}"
+            )
         }
     }
 
@@ -375,7 +377,11 @@ class YouTubeSessionManager(
                 val myUid = activeUserUid ?: return
                 val effects = stateController.onLocalPlayerError(myUid, code, message)
                 applyEffects(effects)
-                playerOverlay.showError(message)
+                val st = stateController.uiState
+                Log.w(
+                    TAG,
+                    "YouTube error | source=${st.errorSource?.name} code=$code msg=$message"
+                )
             }
 
             override fun onCloseRequested() {
@@ -424,7 +430,11 @@ class YouTubeSessionManager(
         val qualityLabel = YouTubeProtocol.formatQualityLabel(state.actualQuality)
         playerOverlay.updateStatus(statusLabel, qualityLabel)
         if (!state.errorMessage.isNullOrBlank()) {
-            playerOverlay.showError(state.errorMessage)
+            val formatted = YouTubeProtocol.formatErrorMessageWithSource(
+                source = state.errorSource,
+                message = state.errorMessage
+            )
+            playerOverlay.showError(formatted)
         }
     }
 
