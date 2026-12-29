@@ -377,24 +377,27 @@ class HeConnectionService : Service() {
             }.getOrDefault(false)
         }
 
-        var mediaType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        val baseFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+        } else {
+            0
+        }
+        val candidates = mutableListOf<Int>()
         if (includeCamera) {
-            mediaType = mediaType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            candidates.add(baseFlag or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            mediaType = mediaType or ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
-            if (canUseLocationForegroundService()) {
-                mediaType = mediaType or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-            }
+        candidates.add(baseFlag or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        for (candidateType in candidates) {
+            val ok = runCatching {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, candidateType)
+                callMediaPromoted = true
+                true
+            }.onFailure { e ->
+                Log.w(TAG, "HeConnectionService call-media promotion attempt failed (type=$candidateType): ${e.message}")
+            }.getOrDefault(false)
+            if (ok) return true
         }
-
-        return runCatching {
-            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, mediaType)
-            callMediaPromoted = true
-            true
-        }.onFailure { e ->
-            Log.w(TAG, "HeConnectionService call-media promotion failed: ${e.message}")
-        }.getOrDefault(false)
+        return false
     }
 
     private fun demoteFromCallMediaInternal() {

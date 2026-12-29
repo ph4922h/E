@@ -862,12 +862,15 @@ object HeSessionCoordinator {
                 HeConnectionService.promoteCallMedia(includeCamera = isVideo)
             }
 
-            if (!foregroundReady) {
-                Log.w(TAG, "Foreground service blocked for ${signal.type}; rejecting call")
+            if (!foregroundReady && !HeConnectionService.isRunning) {
+                Log.w(TAG, "Foreground service unavailable for ${signal.type}; rejecting call")
                 callSignalFilter.markCompleted(callKey)
                 stopCallInternal(notifyRemote = false, expectedSessionId = sessionId)
                 rejectCallSignal(roomCode, signal)
                 return@start
+            }
+            if (!foregroundReady) {
+                Log.w(TAG, "Media FGS promotion blocked in background for ${signal.type}; continuing under active HeConnectionService")
             }
 
             telemetryReporter.updateMediaFlags(

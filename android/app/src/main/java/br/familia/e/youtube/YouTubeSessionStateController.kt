@@ -707,7 +707,7 @@ class YouTubeSessionStateController {
             onLocalPlayerError(
                 myUid = myUid,
                 code = YouTubeProtocol.ERROR_CODE_API_LOAD_FAILED,
-                message = "Tempo esgotado ao carregar o player oficial do YouTube.",
+                message = "Não foi possível carregar o player oficial do YouTube.",
                 nowMs = nowMs,
                 explicitSource = YouTubeErrorSource.TIMEOUT
             )
@@ -715,7 +715,7 @@ class YouTubeSessionStateController {
             onLocalPlayerError(
                 myUid = myUid,
                 code = YouTubeProtocol.ERROR_CODE_PREPARING_TIMEOUT,
-                message = "Tempo esgotado aguardando o player do dispositivo H ficar pronto.",
+                message = "Aguardando o player do dispositivo H ficar pronto.",
                 nowMs = nowMs,
                 explicitSource = YouTubeErrorSource.TIMEOUT
             )

@@ -1130,9 +1130,14 @@ internal object YouTubeEmbedConfig {
           pendingSwitchPlay = playAfterLoad;
           return;
         }
-        if (nextVideoId === lastTrackId && Math.abs((lastProgressSec || 0) - safePos) <= 2.0) return;
+        var currentLoadedId = '';
         try {
-          suppressUntilMs = Date.now() + 1800;
+          var curVd = player.getVideoData && player.getVideoData();
+          if (curVd && curVd.video_id) currentLoadedId = curVd.video_id;
+        } catch (e) {}
+        if (currentLoadedId === nextVideoId && nextVideoId === lastTrackId && Math.abs((lastProgressSec || 0) - safePos) <= 2.0) return;
+        try {
+          suppressUntilMs = Date.now() + 2500;
           lastTrackId = nextVideoId;
           lastProgressSec = safePos;
           if (playAfterLoad && typeof player.loadVideoById === 'function') {
@@ -1177,12 +1182,14 @@ $topLevelVideoIdLine            playerVars: pVars,
                 try { ev.target.setPlaybackQuality(preferredQuality); } catch (e) {}
                 var q = '';
                 try { q = ev.target.getPlaybackQuality() || preferredQuality; } catch (e) { q = preferredQuality; }
-                try {
-                  var initVd = ev.target.getVideoData && ev.target.getVideoData();
-                  if (initVd && initVd.video_id) {
-                    lastTrackId = initVd.video_id;
-                  }
-                } catch (e) {}
+                if (!pendingSwitchVideoId) {
+                  try {
+                    var initVd = ev.target.getVideoData && ev.target.getVideoData();
+                    if (initVd && initVd.video_id) {
+                      lastTrackId = initVd.video_id;
+                    }
+                  } catch (e) {}
+                }
                 if (pendingSwitchVideoId) {
                   var swId = pendingSwitchVideoId;
                   var swPos = pendingSwitchPosSec;
@@ -1221,10 +1228,11 @@ $topLevelVideoIdLine            playerVars: pVars,
                   try {
                     var vd = ev.target.getVideoData && ev.target.getVideoData();
                     if (vd && vd.video_id && expectedMasterVideoId && vd.video_id !== expectedMasterVideoId) {
-                      suppressUntilMs = Date.now() + 1500;
+                      suppressUntilMs = Date.now() + 2500;
                       lastTrackId = expectedMasterVideoId;
+                      lastProgressSec = Math.max(0, lastProgressSec || 0);
                       if (typeof player.cueVideoById === 'function') {
-                        player.cueVideoById({ videoId: expectedMasterVideoId, startSeconds: Math.max(0, lastProgressSec || 0), suggestedQuality: preferredQuality });
+                        player.cueVideoById({ videoId: expectedMasterVideoId, startSeconds: lastProgressSec, suggestedQuality: preferredQuality });
                       }
                       return;
                     }
