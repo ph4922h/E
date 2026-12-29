@@ -11,6 +11,8 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.text.Layout
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -79,6 +81,7 @@ class MessagePopupOverlayView(
         // 2. Card centralizado: sem título, sem fundo interno para o texto, rolagem com altura máxima
         val metrics = context.resources.displayMetrics
         val cardWidth = min((metrics.widthPixels * 0.88f).toInt(), dp(360))
+        val innerTextWidth = (cardWidth - dp(44)).coerceAtLeast(dp(120))
         val maxScrollHeight = min((metrics.heightPixels * 0.42f).toInt(), dp(260))
 
         cardView = LinearLayout(context).apply {
@@ -94,8 +97,9 @@ class MessagePopupOverlayView(
             val padBottom = dp(16)
             setPadding(padH, padTop, padH, padBottom)
             elevation = dp(12).toFloat()
-            clipChildren = false
-            clipToPadding = false
+            clipChildren = true
+            clipToPadding = true
+            clipToOutline = true
         }
 
         // Para mensagens gigantes (ex.: múltiplas partes / > 24.000 caracteres),
@@ -105,13 +109,22 @@ class MessagePopupOverlayView(
             val listView = MaxHeightListView(context, maxScrollHeight).apply {
                 divider = null
                 dividerHeight = 0
-                isVerticalScrollBarEnabled = true
-                overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+                isVerticalScrollBarEnabled = false
+                isHorizontalScrollBarEnabled = false
+                isScrollbarFadingEnabled = true
+                overScrollMode = View.OVER_SCROLL_NEVER
+                clipChildren = true
+                clipToPadding = true
                 setBackgroundColor(Color.TRANSPARENT)
                 selector = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
                 adapter = object : ArrayAdapter<String>(context, 0, segments) {
                     override fun getView(position: Int, convertView: View?, parent: android.view.ViewGroup): View {
                         val tv = (convertView as? TextView) ?: TextView(context).apply {
+                            layoutParams = android.widget.AbsListView.LayoutParams(
+                                LayoutParams.MATCH_PARENT,
+                                LayoutParams.WRAP_CONTENT
+                            )
+                            maxWidth = innerTextWidth
                             setTextColor(Color.parseColor("#E8EAED"))
                             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
                             setLineSpacing(dpF(4f), 1f)
@@ -119,6 +132,10 @@ class MessagePopupOverlayView(
                             setPadding(0, dp(2), 0, dp(2))
                             gravity = Gravity.START
                             textAlignment = View.TEXT_ALIGNMENT_VIEW_START
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                breakStrategy = Layout.BREAK_STRATEGY_SIMPLE
+                                hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
+                            }
                         }
                         tv.text = getItem(position).orEmpty()
                         return tv
@@ -128,13 +145,18 @@ class MessagePopupOverlayView(
             listView
         } else {
             val scrollView = MaxHeightScrollView(context, maxScrollHeight).apply {
-                isVerticalScrollBarEnabled = true
-                overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+                isVerticalScrollBarEnabled = false
+                isHorizontalScrollBarEnabled = false
+                isScrollbarFadingEnabled = true
+                overScrollMode = View.OVER_SCROLL_NEVER
+                clipChildren = true
+                clipToPadding = true
                 setBackgroundColor(Color.TRANSPARENT)
             }
 
             val messageView = TextView(context).apply {
                 text = messageText
+                maxWidth = innerTextWidth
                 setTextColor(Color.parseColor("#E8EAED"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
                 setLineSpacing(dpF(4f), 1f)
@@ -142,6 +164,10 @@ class MessagePopupOverlayView(
                 setPadding(0, dp(2), 0, dp(4))
                 gravity = Gravity.CENTER_HORIZONTAL
                 textAlignment = View.TEXT_ALIGNMENT_CENTER
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    breakStrategy = Layout.BREAK_STRATEGY_SIMPLE
+                    hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
+                }
             }
             scrollView.addView(
                 messageView,
@@ -172,12 +198,12 @@ class MessagePopupOverlayView(
         }
         heartContainer.setOnClickListener { triggerHeartExplosion() }
 
-        // Coração levemente menor (54x45 dp, preservando a proporção 256:214 da arte original)
+        // Coração (56x50 dp, preservando a proporção 256:230 de vermelho.png)
         // com área de toque mínima acessível de 48 dp de altura.
         heartContainer.minimumHeight = dp(48)
         heartContainer.addView(
             heartButton,
-            LayoutParams(dp(54), dp(45), Gravity.CENTER)
+            LayoutParams(dp(56), dp(50), Gravity.CENTER)
         )
 
         cardView.addView(
@@ -235,8 +261,8 @@ class MessagePopupOverlayView(
 
         val centerX = (heartLoc[0] - rootLoc[0]) + heartButton.width / 2f
         val centerY = (heartLoc[1] - rootLoc[1]) + heartButton.height / 2f
-        val heartW = heartButton.width.toFloat().coerceAtLeast(dpF(54f))
-        val heartH = heartButton.height.toFloat().coerceAtLeast(dpF(45f))
+        val heartW = heartButton.width.toFloat().coerceAtLeast(dpF(56f))
+        val heartH = heartButton.height.toFloat().coerceAtLeast(dpF(50f))
         val minScreenDim = min(width, height).toFloat()
             .takeIf { it > 0f }
             ?: min(
@@ -313,27 +339,29 @@ class MessagePopupOverlayView(
         private val maxHeightPx: Int
     ) : ScrollView(context) {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val child = getChildAt(0) as? TextView
+            if (child != null) {
+                val availWidth = (MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight)
+                    .coerceAtLeast(1)
+                val childWidthSpec = MeasureSpec.makeMeasureSpec(availWidth, MeasureSpec.AT_MOST)
+                val fullHeightSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+                child.measure(childWidthSpec, fullHeightSpec)
+                val needsScroll = child.measuredHeight > maxHeightPx
+                val desiredGravity = if (needsScroll) Gravity.START else Gravity.CENTER_HORIZONTAL
+                val desiredAlignment = if (needsScroll) {
+                    View.TEXT_ALIGNMENT_VIEW_START
+                } else {
+                    View.TEXT_ALIGNMENT_CENTER
+                }
+                if (child.gravity != desiredGravity || child.textAlignment != desiredAlignment) {
+                    child.gravity = desiredGravity
+                    child.textAlignment = desiredAlignment
+                }
+            }
             val cappedSpec = MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
             super.onMeasure(widthMeasureSpec, cappedSpec)
-            val child = getChildAt(0) as? TextView ?: return
-            val fullHeightSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
-            val childWidthSpec = getChildMeasureSpec(
-                widthMeasureSpec,
-                paddingLeft + paddingRight,
-                child.layoutParams?.width ?: LayoutParams.MATCH_PARENT
-            )
-            child.measure(childWidthSpec, fullHeightSpec)
-            val needsScroll = child.measuredHeight > maxHeightPx
-            val desiredGravity = if (needsScroll) Gravity.START else Gravity.CENTER_HORIZONTAL
-            val desiredAlignment = if (needsScroll) {
-                View.TEXT_ALIGNMENT_VIEW_START
-            } else {
-                View.TEXT_ALIGNMENT_CENTER
-            }
-            if (child.gravity != desiredGravity || child.textAlignment != desiredAlignment) {
-                child.gravity = desiredGravity
-                child.textAlignment = desiredAlignment
-                child.measure(childWidthSpec, fullHeightSpec)
+            if (measuredHeight > maxHeightPx) {
+                setMeasuredDimension(measuredWidth, maxHeightPx)
             }
         }
 
@@ -350,6 +378,9 @@ class MessagePopupOverlayView(
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val cappedSpec = MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
             super.onMeasure(widthMeasureSpec, cappedSpec)
+            if (measuredHeight > maxHeightPx) {
+                setMeasuredDimension(measuredWidth, maxHeightPx)
+            }
         }
 
         override fun onTouchEvent(ev: MotionEvent?): Boolean {

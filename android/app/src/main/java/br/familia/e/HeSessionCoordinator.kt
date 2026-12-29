@@ -288,6 +288,18 @@ object HeSessionCoordinator {
         youTubeManager.dismissError()
     }
 
+    fun isYouTubeFullscreenExpanded(): Boolean =
+        initialized && youTubeManager.isPlayerFullscreenExpanded()
+
+    fun isYouTubeWithinFullscreenSettleWindow(): Boolean =
+        initialized && youTubeManager.isPlayerWithinFullscreenSettleWindow()
+
+    fun minimizeYouTubeIfExpanded() {
+        if (initialized) {
+            youTubeManager.minimizePlayerToPip()
+        }
+    }
+
     fun clearStatusNotice() {
         _uiState.update { it.copy(statusNotice = null) }
     }

@@ -4,16 +4,32 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Path
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import br.familia.e.HeSessionCoordinator
 
 class RemoteControlAccessibilityService : AccessibilityService() {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val homeLauncherPackage: String? by lazy {
+        runCatching {
+            val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
+                ?.activityInfo
+                ?.packageName
+                ?.lowercase()
+        }.getOrNull()
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -21,7 +37,25 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         Log.i(TAG, "RemoteControlAccessibilityService connected")
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        if (!HeSessionCoordinator.isYouTubeFullscreenExpanded()) return
+        if (HeSessionCoordinator.isYouTubeWithinFullscreenSettleWindow()) return
+
+        val pkg = event.packageName?.toString()?.lowercase().orEmpty()
+        val cls = event.className?.toString()?.lowercase().orEmpty()
+        if (pkg.isBlank() || pkg == packageName.lowercase()) return
+
+        val homePkg = homeLauncherPackage
+        val isHomeOrRecents = (!homePkg.isNullOrBlank() && pkg == homePkg && !cls.contains("dialog")) ||
+            cls.contains("recents") ||
+            cls.contains("overview")
+        if (isHomeOrRecents) {
+            mainHandler.post {
+                HeSessionCoordinator.minimizeYouTubeIfExpanded()
+            }
+        }
+    }
 
     override fun onInterrupt() = Unit
 

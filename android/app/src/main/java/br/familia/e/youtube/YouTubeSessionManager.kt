@@ -122,6 +122,15 @@ class YouTubeSessionManager(
 
     fun isListenerAttached(): Boolean = listener != null
 
+    fun isPlayerFullscreenExpanded(): Boolean = playerOverlay.isFullscreenExpanded()
+
+    fun isPlayerWithinFullscreenSettleWindow(): Boolean =
+        playerOverlay.isWithinFullscreenSettleWindow()
+
+    fun minimizePlayerToPip() {
+        playerOverlay.minimizeToPip()
+    }
+
     fun onForegroundChanged(inForeground: Boolean) {
         mainHandler.post {
             val st = stateController.uiState

@@ -35,9 +35,11 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -60,8 +62,11 @@ import br.familia.e.ui.OnboardingScreen
 import br.familia.e.ui.PermissionsScreen
 import br.familia.e.ui.RemoteVideoView
 import br.familia.e.ui.SessionOverlays
+import br.familia.e.youtube.SadRejectAnchor
+import br.familia.e.youtube.SadRejectBurstView
 import br.familia.e.youtube.YouTubeAuthDialog
 import br.familia.e.youtube.YouTubePhase
+import kotlinx.coroutines.delay
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
 import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes
@@ -91,6 +96,7 @@ class MainActivity : ComponentActivity() {
     private var showScreenCaptureRationaleDialog by mutableStateOf(false)
     private var showRestrictedSettingsGuideDialog by mutableStateOf(false)
     private var showManageDialog by mutableStateOf(false)
+    private var activeSadRejectAnchor by mutableStateOf<SadRejectAnchor?>(null)
     private var notificationAccessEnabled by mutableStateOf(false)
     private var isResumed by mutableStateOf(false)
     private var pendingOverlayCheck = false
@@ -659,7 +665,10 @@ class MainActivity : ComponentActivity() {
                     YouTubeAuthDialog(
                         state = youTubeState,
                         onAccept = { HeSessionCoordinator.respondToYouTubeAuth(applicationContext, accept = true) },
-                        onReject = { HeSessionCoordinator.respondToYouTubeAuth(applicationContext, accept = false) }
+                        onReject = { anchor ->
+                            activeSadRejectAnchor = anchor
+                            HeSessionCoordinator.respondToYouTubeAuth(applicationContext, accept = false)
+                        }
                     )
                 }
 
@@ -686,8 +695,36 @@ class MainActivity : ComponentActivity() {
                         }
                     )
                 }
+
+                activeSadRejectAnchor?.let { anchor ->
+                    key(anchor.id) {
+                        AndroidView(
+                            factory = { ctx ->
+                                SadRejectBurstView(
+                                    context = ctx,
+                                    anchorScreenX = anchor.centerX,
+                                    anchorScreenY = anchor.centerY,
+                                    anchorWidthPx = anchor.widthPx,
+                                    anchorHeightPx = anchor.heightPx
+                                )
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    LaunchedEffect(anchor.id) {
+                        delay(1700L)
+                        if (activeSadRejectAnchor?.id == anchor.id) {
+                            activeSadRejectAnchor = null
+                        }
+                    }
+                }
             }
         }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        HeSessionCoordinator.minimizeYouTubeIfExpanded()
     }
 
     private fun handleAcceptIncomingScreen() {
