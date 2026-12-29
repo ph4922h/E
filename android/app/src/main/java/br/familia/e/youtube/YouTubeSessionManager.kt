@@ -266,7 +266,7 @@ class YouTubeSessionManager(
                     playerOverlay.dismiss()
                 }
                 is YouTubeEffect.SwitchTrack -> {
-                    playerOverlay.switchTrack(effect.videoId)
+                    playerOverlay.switchTrack(effect.videoId, effect.positionSec, effect.shouldPlay)
                 }
                 is YouTubeEffect.ApplyRemoteCommand -> {
                     playerOverlay.applyRemoteCommand(effect.command)

@@ -251,12 +251,14 @@ class YouTubePlayerOverlay(private val appContext: Context) {
         }
     }
 
-    fun switchTrack(videoId: String) {
+    fun switchTrack(videoId: String, startPosSec: Double = 0.0, shouldPlay: Boolean = true) {
         val safeId = videoId.trim().replace(Regex("[^A-Za-z0-9_-]"), "")
         if (!YouTubeProtocol.isValidVideoId(safeId)) return
+        val safePos = String.format(java.util.Locale.US, "%.2f", startPosSec.coerceAtLeast(0.0))
+        val playFlag = if (shouldPlay) "true" else "false"
         mainHandler.post {
             val wv = webView ?: return@post
-            val js = "window.__heYtSwitchTrack && window.__heYtSwitchTrack('$safeId');"
+            val js = "window.__heYtSwitchTrack && window.__heYtSwitchTrack('$safeId', $safePos, $playFlag);"
             runCatching { wv.evaluateJavascript(js, null) }
         }
     }
@@ -960,7 +962,7 @@ internal object YouTubeEmbedConfig {
         val safeId = videoId.trim().takeIf { YouTubeProtocol.isValidVideoId(it) } ?: ""
         val safeListId = listId?.trim()?.takeIf { Regex("^[A-Za-z0-9_-]{2,64}$").matches(it) } ?: ""
         val safeListIdx = if (listIndexZeroBased >= 0) listIndexZeroBased else -1
-        val topLevelVideoIdLine = if (safeListId.isEmpty() && safeId.isNotEmpty()) "            videoId: '$safeId',\n" else ""
+        val topLevelVideoIdLine = if (safeId.isNotEmpty()) "            videoId: '$safeId',\n" else ""
         val safeQuality = preferredQuality.trim().replace(Regex("[^a-zA-Z0-9_]"), "")
             .ifEmpty { YouTubeProtocol.PREFERRED_QUALITY }
         val safeBridge = bridgeName.trim().replace(Regex("[^a-zA-Z0-9_]"), "")
@@ -990,8 +992,11 @@ internal object YouTubeEmbedConfig {
       var listId = '$safeListId';
       var listIndexZeroBased = $safeListIdx;
       var playlistPositioned = false;
+      var expectedMasterVideoId = videoId;
       var lastTrackId = videoId;
       var pendingSwitchVideoId = '';
+      var pendingSwitchPosSec = 0;
+      var pendingSwitchPlay = true;
       var lastProgressSec = -1;
       var playerOrigin = '$playerOrigin';
       var playerReferer = '$playerReferer';
@@ -1114,29 +1119,36 @@ internal object YouTubeEmbedConfig {
         } catch (e) {}
       };
 
-      window.__heYtSwitchTrack = function(nextVideoId) {
+      window.__heYtSwitchTrack = function(nextVideoId, startPosSec, shouldPlay) {
         if (!nextVideoId) return;
+        var safePos = Math.max(0, Number(startPosSec || 0) || 0);
+        var playAfterLoad = (shouldPlay !== false);
+        expectedMasterVideoId = nextVideoId;
         if (!player) {
           pendingSwitchVideoId = nextVideoId;
+          pendingSwitchPosSec = safePos;
+          pendingSwitchPlay = playAfterLoad;
           return;
         }
-        if (nextVideoId === lastTrackId) return;
+        if (nextVideoId === lastTrackId && Math.abs((lastProgressSec || 0) - safePos) <= 2.0) return;
         try {
           suppressUntilMs = Date.now() + 1800;
           lastTrackId = nextVideoId;
-          lastProgressSec = 0;
-          if (listId && typeof player.getPlaylist === 'function' && typeof player.playVideoAt === 'function') {
-            var pl = player.getPlaylist();
-            if (pl && pl.length) {
-              var idx = pl.indexOf(nextVideoId);
-              if (idx >= 0) {
-                player.playVideoAt(idx);
-                return;
-              }
-            }
-          }
-          if (typeof player.loadVideoById === 'function') {
-            player.loadVideoById(nextVideoId, 0);
+          lastProgressSec = safePos;
+          if (playAfterLoad && typeof player.loadVideoById === 'function') {
+            player.loadVideoById({
+              videoId: nextVideoId,
+              startSeconds: safePos,
+              suggestedQuality: preferredQuality
+            });
+          } else if (typeof player.cueVideoById === 'function') {
+            player.cueVideoById({
+              videoId: nextVideoId,
+              startSeconds: safePos,
+              suggestedQuality: preferredQuality
+            });
+          } else if (typeof player.loadVideoById === 'function') {
+            player.loadVideoById(nextVideoId, safePos);
           }
         } catch (e) {}
       };
@@ -1154,13 +1166,6 @@ internal object YouTubeEmbedConfig {
             origin: playerOrigin,
             widget_referrer: playerReferer
           };
-          if (listId) {
-            pVars.listType = 'playlist';
-            pVars.list = listId;
-            if (listIndexZeroBased >= 0) {
-              pVars.index = listIndexZeroBased;
-            }
-          }
           var pConfig = {
             width: '100%',
             height: '100%',
@@ -1169,18 +1174,6 @@ $topLevelVideoIdLine            playerVars: pVars,
               onReady: function(ev) {
                 enforceIframeAttributes();
                 emitDiag('player_ready');
-                try {
-                  if (listId && videoId && listIndexZeroBased < 0 && !playlistPositioned) {
-                    var pl = ev.target.getPlaylist && ev.target.getPlaylist();
-                    if (pl && pl.length) {
-                      var foundIdx = pl.indexOf(videoId);
-                      if (foundIdx > 0 && ev.target.cuePlaylist) {
-                        playlistPositioned = true;
-                        ev.target.cuePlaylist({ listType: 'playlist', list: listId, index: foundIdx });
-                      }
-                    }
-                  }
-                } catch (e) {}
                 try { ev.target.setPlaybackQuality(preferredQuality); } catch (e) {}
                 var q = '';
                 try { q = ev.target.getPlaybackQuality() || preferredQuality; } catch (e) { q = preferredQuality; }
@@ -1192,8 +1185,12 @@ $topLevelVideoIdLine            playerVars: pVars,
                 } catch (e) {}
                 if (pendingSwitchVideoId) {
                   var swId = pendingSwitchVideoId;
+                  var swPos = pendingSwitchPosSec;
+                  var swPlay = pendingSwitchPlay;
                   pendingSwitchVideoId = '';
-                  window.__heYtSwitchTrack(swId);
+                  pendingSwitchPosSec = 0;
+                  pendingSwitchPlay = true;
+                  window.__heYtSwitchTrack(swId, swPos, swPlay);
                 }
                 emit({ event: 'ready', quality: q });
                 if (progressTimer) clearInterval(progressTimer);
@@ -1220,28 +1217,25 @@ $topLevelVideoIdLine            playerVars: pVars,
                 if (Date.now() < suppressUntilMs) return;
                 var pos = 0;
                 try { pos = Number(ev.target.getCurrentTime() || 0); } catch (e) {}
-                if (ev.data === 1) {
+                if (ev.data === 1 || ev.data === 3) {
                   try {
                     var vd = ev.target.getVideoData && ev.target.getVideoData();
-                    if (vd && vd.video_id && vd.video_id !== lastTrackId) {
-                      lastTrackId = vd.video_id;
-                      lastProgressSec = pos;
-                      emit({ event: 'video_changed', videoId: vd.video_id, title: vd.title || '' });
+                    if (vd && vd.video_id && expectedMasterVideoId && vd.video_id !== expectedMasterVideoId) {
+                      suppressUntilMs = Date.now() + 1500;
+                      lastTrackId = expectedMasterVideoId;
+                      if (typeof player.cueVideoById === 'function') {
+                        player.cueVideoById({ videoId: expectedMasterVideoId, startSeconds: Math.max(0, lastProgressSec || 0), suggestedQuality: preferredQuality });
+                      }
+                      return;
                     }
                   } catch (e) {}
+                }
+                if (ev.data === 1) {
                   emit({ event: 'play', positionSec: pos });
                 } else if (ev.data === 2) {
                   emit({ event: 'pause', positionSec: pos });
                 } else if (ev.data === 0) {
-                  if (listId && player && typeof player.nextVideo === 'function') {
-                    try {
-                      var plArr = player.getPlaylist ? player.getPlaylist() : null;
-                      var plIdx = player.getPlaylistIndex ? player.getPlaylistIndex() : -1;
-                      if (!plArr || !plArr.length || plIdx < 0 || plIdx + 1 < plArr.length) {
-                        player.nextVideo();
-                      }
-                    } catch (e) { try { player.nextVideo(); } catch (e2) {} }
-                  }
+                  // E apenas aguarda o H enviar a próxima faixa da playlist
                 }
               },
               onPlaybackQualityChange: function(ev) {

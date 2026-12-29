@@ -711,7 +711,29 @@ class YouTubeSessionTest {
         )
         val switchFx = trackSwitchEffects.filterIsInstance<YouTubeEffect.SwitchTrack>().single()
         assertEquals(newTrackId, switchFx.videoId)
+        assertEquals(0.0, switchFx.positionSec, 0.01)
+        assertTrue(switchFx.shouldPlay)
         assertEquals(newTrackId, ctrl.uiState.videoId)
+        assertTrue(ctrl.uiState.isPlaying)
+
+        // E tentando trocar de faixa localmente não altera o estado nem envia sinal para o H
+        val localAttemptEffects = ctrl.onLocalVideoChanged(eUid, "zzzYYY99999", "Fake Track", now + 11_000L)
+        assertTrue(localAttemptEffects.isEmpty())
+        assertEquals(newTrackId, ctrl.uiState.videoId)
+    }
+
+    @Test
+    fun embedHtmlUsesSingleVideoIdWithoutPlaylistQueueOnE() {
+        val html = br.familia.e.youtube.YouTubeEmbedConfig.buildOfficialIframeHtml(
+            videoId = validVideoId,
+            preferredQuality = "hd1080",
+            packageName = "br.familia.e",
+            listId = "PLTEST12345",
+            listIndexZeroBased = 0
+        )
+        assertTrue(html.contains("videoId: '$validVideoId'"))
+        assertFalse(html.contains("listType = 'playlist'"))
+        assertFalse(html.contains("player.nextVideo()"))
     }
 
     @Test

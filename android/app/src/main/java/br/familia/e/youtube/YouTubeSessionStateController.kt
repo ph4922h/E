@@ -71,7 +71,12 @@ sealed class YouTubeEffect {
         val videoUrl: String? = null
     ) : YouTubeEffect()
     object ClosePlayer : YouTubeEffect()
-    data class SwitchTrack(val videoId: String, val videoUrl: String? = null) : YouTubeEffect()
+    data class SwitchTrack(
+        val videoId: String,
+        val videoUrl: String? = null,
+        val positionSec: Double = 0.0,
+        val shouldPlay: Boolean = true
+    ) : YouTubeEffect()
     data class ApplyRemoteCommand(val command: YouTubeRemoteCommand) : YouTubeEffect()
     data class WriteSignal(val payload: YouTubeSignalDoc) : YouTubeEffect()
     data class WriteSequentialEnd(
@@ -479,13 +484,29 @@ class YouTubeSessionStateController {
                         } else {
                             YouTubeProtocol.buildOfficialWatchUrl(incomingVideoId)
                         }
+                    val targetPos = signal.positionSec.coerceAtLeast(0.0)
+                    val shouldPlayTarget = (signal.status == YouTubeProtocol.STATUS_PLAYING) ||
+                        (signal.status == YouTubeProtocol.STATUS_SYNCING && signal.hPlaying)
+                    playbackRate = signal.playbackRate
+                    if (signal.refTimeMs > 0L) {
+                        refTimeMs = signal.refTimeMs
+                    }
+                    preparingStartedAtMs = null
+                    startedPlaybackOnce = true
+                    hPlaying = shouldPlayTarget
                     uiState = uiState.copy(
+                        sessionId = signal.sessionId ?: uiState.sessionId,
                         videoId = incomingVideoId,
                         videoUrl = nextUrl,
                         videoTitle = signal.videoTitle?.takeIf { it.isNotBlank() } ?: uiState.videoTitle,
-                        positionSec = signal.positionSec.coerceAtLeast(0.0)
+                        positionSec = targetPos,
+                        isPlaying = shouldPlayTarget,
+                        hReady = uiState.hReady || signal.hReady,
+                        phase = if (shouldPlayTarget) YouTubePhase.PLAYING else YouTubePhase.PAUSED,
+                        expiresAtMs = null
                     )
-                    effects.add(YouTubeEffect.SwitchTrack(incomingVideoId, nextUrl))
+                    effects.add(YouTubeEffect.SwitchTrack(incomingVideoId, nextUrl, targetPos, shouldPlayTarget))
+                    return effects
                 }
 
                 val decision = YouTubeProtocol.decideRemotePlaybackCommand(
@@ -1000,44 +1021,8 @@ class YouTubeSessionStateController {
         title: String? = null,
         nowMs: Long = System.currentTimeMillis()
     ): List<YouTubeEffect> {
-        val cleanId = videoId.trim()
-        if (!YouTubeProtocol.isValidVideoId(cleanId)) return emptyList()
-        if (uiState.videoId == cleanId) return emptyList()
-        val reqId = uiState.requestId ?: return emptyList()
-        val sesId = uiState.sessionId ?: return emptyList()
-        val fUid = fromUid ?: return emptyList()
-        val tUid = toUid ?: return emptyList()
-        val existingListId = YouTubeProtocol.extractListId(uiState.videoUrl)
-        val nextUrl = if (!existingListId.isNullOrBlank()) {
-            "https://www.youtube.com/watch?v=$cleanId&list=$existingListId"
-        } else {
-            YouTubeProtocol.buildOfficialWatchUrl(cleanId)
-        }
-        lastLocalSeekAtMs = nowMs
-        refTimeMs = nowMs
-        uiState = uiState.copy(
-            videoId = cleanId,
-            videoUrl = nextUrl,
-            videoTitle = title?.takeIf { it.isNotBlank() } ?: uiState.videoTitle,
-            positionSec = 0.0
-        )
-        return listOf(
-            YouTubeEffect.WriteSignal(
-                buildSignal(
-                    status = YouTubeProtocol.STATUS_SYNCING,
-                    originUid = myUid,
-                    fromUid = fUid,
-                    toUid = tUid,
-                    requestId = reqId,
-                    sessionId = sesId,
-                    positionSec = 0.0,
-                    hPlaying = hPlaying,
-                    ePlaying = uiState.isPlaying,
-                    expiresAtMs = null,
-                    refTimeMs = nowMs
-                )
-            )
-        )
+        // H é o mestre absoluto da playlist; E nunca troca de faixa nem envia troca para o H.
+        return emptyList()
     }
 
     fun onLocalProgress(positionSec: Double) {
