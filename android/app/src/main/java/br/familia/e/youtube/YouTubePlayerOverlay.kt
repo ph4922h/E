@@ -993,6 +993,7 @@ internal object YouTubeEmbedConfig {
       var listIndexZeroBased = $safeListIdx;
       var playlistPositioned = false;
       var expectedMasterVideoId = videoId;
+      var expectedMasterShouldPlay = true;
       var lastTrackId = videoId;
       var pendingSwitchVideoId = '';
       var pendingSwitchPosSec = 0;
@@ -1124,7 +1125,8 @@ internal object YouTubeEmbedConfig {
         var safePos = Math.max(0, Number(startPosSec || 0) || 0);
         var playAfterLoad = (shouldPlay !== false);
         expectedMasterVideoId = nextVideoId;
-        if (!player) {
+        expectedMasterShouldPlay = playAfterLoad;
+        if (!player || typeof player.loadVideoById !== 'function') {
           pendingSwitchVideoId = nextVideoId;
           pendingSwitchPosSec = safePos;
           pendingSwitchPlay = playAfterLoad;
@@ -1177,6 +1179,9 @@ internal object YouTubeEmbedConfig {
 $topLevelVideoIdLine            playerVars: pVars,
             events: {
               onReady: function(ev) {
+                if (ev && ev.target && (!player || typeof player.loadVideoById !== 'function')) {
+                  player = ev.target;
+                }
                 enforceIframeAttributes();
                 emitDiag('player_ready');
                 try { ev.target.setPlaybackQuality(preferredQuality); } catch (e) {}
@@ -1231,7 +1236,9 @@ $topLevelVideoIdLine            playerVars: pVars,
                       suppressUntilMs = Date.now() + 2500;
                       lastTrackId = expectedMasterVideoId;
                       lastProgressSec = Math.max(0, lastProgressSec || 0);
-                      if (typeof player.cueVideoById === 'function') {
+                      if (expectedMasterShouldPlay && typeof player.loadVideoById === 'function') {
+                        player.loadVideoById({ videoId: expectedMasterVideoId, startSeconds: lastProgressSec, suggestedQuality: preferredQuality });
+                      } else if (typeof player.cueVideoById === 'function') {
                         player.cueVideoById({ videoId: expectedMasterVideoId, startSeconds: lastProgressSec, suggestedQuality: preferredQuality });
                       }
                       return;
