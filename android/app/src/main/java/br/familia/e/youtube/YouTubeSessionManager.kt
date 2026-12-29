@@ -430,28 +430,10 @@ class YouTubeSessionManager(
         val screenActive = isScreenShareActive()
         stateController.updateCoexistenceFlags(callActive, screenActive)
         _uiState.value = stateController.uiState
-        playerOverlay.updateCoexistenceWarning(callActive, screenActive)
     }
 
     private fun updatePlayerUiStatus(state: YouTubeUiState) {
-        if (!playerOverlay.isShowing()) return
-        val statusLabel = when (state.phase) {
-            YouTubePhase.AUTHORIZED, YouTubePhase.PREPARING -> "Preparando reprodução"
-            YouTubePhase.PLAYING -> "Reproduzindo"
-            YouTubePhase.PAUSED -> "Pausado"
-            YouTubePhase.SYNCING -> "Sincronizando"
-            YouTubePhase.ERROR -> "Erro"
-            else -> ""
-        }
-        val qualityLabel = YouTubeProtocol.formatQualityLabel(state.actualQuality)
-        playerOverlay.updateStatus(statusLabel, qualityLabel)
-        if (!state.errorMessage.isNullOrBlank()) {
-            val formatted = YouTubeProtocol.formatErrorMessageWithSource(
-                source = state.errorSource,
-                message = state.errorMessage
-            )
-            playerOverlay.showError(formatted)
-        }
+        // Sem frases de status, timeout ou coexistência visíveis durante a reprodução do vídeo.
     }
 
     private fun startAuthTick() {

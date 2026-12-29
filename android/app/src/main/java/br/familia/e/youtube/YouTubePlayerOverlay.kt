@@ -2,9 +2,11 @@ package br.familia.e.youtube
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -33,7 +35,9 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.LinearLayout
+import android.widget.Space
 import android.widget.TextView
+import br.familia.e.R
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.Collections
@@ -69,6 +73,7 @@ class YouTubePlayerOverlay(private val appContext: Context) {
         appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
     private var rootContainer: LinearLayout? = null
+    private var headerView: LinearLayout? = null
     private var headerTitleView: TextView? = null
     private var statusBadgeView: TextView? = null
     private var coexistenceView: TextView? = null
@@ -76,6 +81,9 @@ class YouTubePlayerOverlay(private val appContext: Context) {
     private var webHost: FrameLayout? = null
     private var webView: WebView? = null
     private var resizeButton: ImageButton? = null
+    private var fullscreenRightBar: LinearLayout? = null
+    private var fsCloseButton: ImageButton? = null
+    private var fsMinimizeButton: ImageButton? = null
     private var windowParams: WindowManager.LayoutParams? = null
 
     private var activeSessionId: String? = null
@@ -165,36 +173,13 @@ class YouTubePlayerOverlay(private val appContext: Context) {
             val root = LinearLayout(appContext).apply {
                 orientation = LinearLayout.VERTICAL
                 elevation = dp(10).toFloat()
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(16).toFloat()
-                    setColor(Color.rgb(16, 20, 28))
-                    setStroke(dp(1), Color.argb(120, 92, 148, 255))
-                }
+                background = createCompactBackground()
                 clipToOutline = true
             }
 
             val header = buildHeaderView(videoTitle ?: "YouTube Sincronizado")
+            headerView = header
             root.addView(header)
-
-            val coex = TextView(appContext).apply {
-                setTextColor(Color.rgb(251, 191, 36))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                setPadding(dp(10), dp(4), dp(10), dp(4))
-                setBackgroundColor(Color.argb(40, 251, 191, 36))
-                visibility = View.GONE
-            }
-            coexistenceView = coex
-            root.addView(coex)
-
-            val errBanner = TextView(appContext).apply {
-                setTextColor(Color.rgb(254, 202, 202))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                setPadding(dp(10), dp(6), dp(10), dp(6))
-                setBackgroundColor(Color.argb(75, 220, 38, 38))
-                visibility = View.GONE
-            }
-            errorBannerView = errBanner
-            root.addView(errBanner)
 
             val host = FrameLayout(appContext).apply {
                 setBackgroundColor(Color.BLACK)
@@ -202,6 +187,11 @@ class YouTubePlayerOverlay(private val appContext: Context) {
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     videoHeight
                 )
+            }
+            host.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                if (isExpanded) {
+                    applyWebViewFullscreenZoom(true)
+                }
             }
             val wv = createHardenedYouTubeWebView(sessionId, videoId, preferredQuality, listId, listIndexZeroBased)
             host.addView(
@@ -212,6 +202,10 @@ class YouTubePlayerOverlay(private val appContext: Context) {
                 )
             )
             root.addView(host)
+
+            val rightBar = buildFullscreenRightBar()
+            fullscreenRightBar = rightBar
+            root.addView(rightBar)
 
             attachDragController(header)
 
@@ -264,37 +258,15 @@ class YouTubePlayerOverlay(private val appContext: Context) {
     }
 
     fun updateStatus(statusText: String, qualityLabel: String? = null) {
-        mainHandler.post {
-            val badge = statusBadgeView ?: return@post
-            badge.text = if (!qualityLabel.isNullOrBlank()) "$statusText · $qualityLabel" else statusText
-        }
+        // Sem exibição de frases de status durante a reprodução
     }
 
     fun updateCoexistenceWarning(callActive: Boolean, screenShareActive: Boolean) {
-        mainHandler.post {
-            val view = coexistenceView ?: return@post
-            val parts = mutableListOf<String>()
-            if (callActive) {
-                parts.add("Chamada ativa: áudio em modo comunicação")
-            }
-            if (screenShareActive) {
-                parts.add("Transmissão de tela ativa")
-            }
-            if (parts.isEmpty()) {
-                view.visibility = View.GONE
-            } else {
-                view.text = parts.joinToString(" • ")
-                view.visibility = View.VISIBLE
-            }
-        }
+        // Sem exibição de avisos de chamada/transmissão/microfone durante o vídeo
     }
 
     fun showError(message: String) {
-        mainHandler.post {
-            val view = errorBannerView ?: return@post
-            view.text = message
-            view.visibility = View.VISIBLE
-        }
+        // Sem exibição de frases de timeout/espera/erro sobre o player durante o vídeo
     }
 
     fun dismiss() {
@@ -318,6 +290,7 @@ class YouTubePlayerOverlay(private val appContext: Context) {
 
     private fun clearReferences() {
         rootContainer = null
+        headerView = null
         headerTitleView = null
         statusBadgeView = null
         coexistenceView = null
@@ -325,10 +298,22 @@ class YouTubePlayerOverlay(private val appContext: Context) {
         webHost = null
         webView = null
         resizeButton = null
+        fullscreenRightBar = null
+        fsCloseButton = null
+        fsMinimizeButton = null
         windowParams = null
         activeSessionId = null
         activeVideoId = null
         currentListener = null
+        isExpanded = false
+    }
+
+    private fun createCompactBackground(): GradientDrawable {
+        return GradientDrawable().apply {
+            cornerRadius = dp(16).toFloat()
+            setColor(Color.rgb(16, 20, 28))
+            setStroke(dp(1), Color.argb(120, 92, 148, 255))
+        }
     }
 
     private fun buildHeaderView(title: String): LinearLayout {
@@ -345,6 +330,7 @@ class YouTubePlayerOverlay(private val appContext: Context) {
 
         val textColumn = LinearLayout(appContext).apply {
             orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
 
@@ -358,34 +344,26 @@ class YouTubePlayerOverlay(private val appContext: Context) {
         }
         headerTitleView = titleView
 
-        val statusView = TextView(appContext).apply {
-            text = "Preparando reprodução"
-            setTextColor(Color.rgb(141, 152, 173))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        statusBadgeView = statusView
-
         textColumn.addView(titleView)
-        textColumn.addView(statusView)
         header.addView(textColumn)
 
         val toggleBtn = ImageButton(appContext).apply {
-            setImageResource(android.R.drawable.ic_menu_crop)
-            setColorFilter(Color.rgb(226, 230, 239))
+            setImageResource(R.drawable.ic_yt_expand)
+            setColorFilter(Color.rgb(92, 148, 255))
             background = null
-            contentDescription = "Expandir ou minimizar player do YouTube"
+            stateListAnimator = null
+            contentDescription = "Expandir player do YouTube"
             layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
-            setOnClickListener { toggleExpandedSize() }
+            setOnClickListener { setExpanded(true) }
         }
         resizeButton = toggleBtn
         header.addView(toggleBtn)
 
         val closeBtn = ImageButton(appContext).apply {
-            setImageResource(android.R.drawable.ic_menu_close_clear_cancel)
+            setImageResource(R.drawable.ic_close_mini)
             setColorFilter(Color.rgb(248, 113, 113))
             background = null
+            stateListAnimator = null
             contentDescription = "Fechar vídeo do YouTube"
             layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
             setOnClickListener {
@@ -398,39 +376,181 @@ class YouTubePlayerOverlay(private val appContext: Context) {
         return header
     }
 
-    private fun toggleExpandedSize() {
+    private fun buildFullscreenRightBar(): LinearLayout {
+        val bar = LinearLayout(appContext).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                dp(56),
+                LinearLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val closeBtn = ImageButton(appContext).apply {
+            setImageResource(R.drawable.ic_close_mini)
+            setColorFilter(Color.rgb(239, 68, 68))
+            background = null
+            stateListAnimator = null
+            contentDescription = "Fechar vídeo do YouTube"
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+            setOnClickListener {
+                val cb = currentListener
+                cb?.onCloseRequested()
+            }
+        }
+        fsCloseButton = closeBtn
+        bar.addView(closeBtn)
+
+        bar.addView(
+            Space(appContext).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(1), dp(20))
+            }
+        )
+
+        val minimizeBtn = ImageButton(appContext).apply {
+            setImageResource(R.drawable.ic_yt_minimize)
+            setColorFilter(Color.rgb(226, 230, 239))
+            background = null
+            stateListAnimator = null
+            contentDescription = "Voltar para o miniplayer"
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+            setOnClickListener { setExpanded(false) }
+        }
+        fsMinimizeButton = minimizeBtn
+        bar.addView(minimizeBtn)
+
+        return bar
+    }
+
+    private fun setExpanded(expand: Boolean) {
+        val root = rootContainer ?: return
+        val host = webHost ?: return
+        val params = windowParams ?: return
+        if (isExpanded == expand) return
+
+        val screen = readScreenBounds()
+        if (expand) {
+            lastCompactX = params.x
+            lastCompactY = params.y
+            isExpanded = true
+
+            val rightInset = maxOf(screen.insetRightPx, dp(4))
+            val leftInset = screen.insetLeftPx
+
+            root.orientation = LinearLayout.HORIZONTAL
+            root.background = ColorDrawable(Color.BLACK)
+            root.clipToOutline = false
+            root.elevation = 0f
+            headerView?.visibility = View.GONE
+
+            fullscreenRightBar?.apply {
+                setPadding(0, dp(12), rightInset, dp(12))
+                layoutParams = LinearLayout.LayoutParams(
+                    dp(56) + rightInset,
+                    LinearLayout.LayoutParams.MATCH_PARENT
+                )
+                visibility = View.VISIBLE
+            }
+
+            host.setPadding(leftInset, 0, 0, 0)
+            host.layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                1f
+            )
+
+            params.width = WindowManager.LayoutParams.MATCH_PARENT
+            params.height = WindowManager.LayoutParams.MATCH_PARENT
+            params.x = 0
+            params.y = 0
+            params.screenOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            params.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                params.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            runCatching { windowManager.updateViewLayout(root, params) }
+            host.post { applyWebViewFullscreenZoom(true) }
+            mainHandler.postDelayed({
+                if (isExpanded) {
+                    val rotatedScreen = readScreenBounds()
+                    val rInset = maxOf(rotatedScreen.insetRightPx, dp(4))
+                    val lInset = rotatedScreen.insetLeftPx
+                    fullscreenRightBar?.apply {
+                        setPadding(0, dp(12), rInset, dp(12))
+                        layoutParams = LinearLayout.LayoutParams(
+                            dp(56) + rInset,
+                            LinearLayout.LayoutParams.MATCH_PARENT
+                        )
+                    }
+                    webHost?.setPadding(lInset, 0, 0, 0)
+                    applyWebViewFullscreenZoom(true)
+                }
+            }, 350L)
+        } else {
+            isExpanded = false
+
+            root.orientation = LinearLayout.VERTICAL
+            root.background = createCompactBackground()
+            root.clipToOutline = true
+            root.elevation = dp(10).toFloat()
+            headerView?.visibility = View.VISIBLE
+            fullscreenRightBar?.visibility = View.GONE
+            host.setPadding(0, 0, 0, 0)
+
+            params.screenOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            params.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                params.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+            }
+
+            reapplyCompactBounds()
+            host.post { applyWebViewFullscreenZoom(false) }
+            mainHandler.postDelayed({
+                if (!isExpanded) {
+                    reapplyCompactBounds()
+                }
+            }, 350L)
+        }
+    }
+
+    private fun reapplyCompactBounds() {
         val root = rootContainer ?: return
         val host = webHost ?: return
         val params = windowParams ?: return
         val screen = readScreenBounds()
-        isExpanded = !isExpanded
-
-        val targetW = if (isExpanded) {
-            (screen.widthPx - dp(12)).coerceAtLeast(dp(280))
-        } else {
-            (screen.widthPx - dp(24)).coerceIn(dp(260), dp(360))
-        }
+        val targetW = (screen.widthPx - dp(24)).coerceIn(dp(260), dp(360))
         val targetVideoH = (targetW * 9f / 16f).roundToInt()
-        val hostParams = host.layoutParams
-        hostParams.height = targetVideoH
-        host.layoutParams = hostParams
 
+        host.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            targetVideoH
+        )
         params.width = targetW
-        if (isExpanded) {
-            lastCompactX = params.x
-            lastCompactY = params.y
-            params.x = ((screen.widthPx - targetW) / 2).coerceAtLeast(dp(4))
-            params.y = screen.insetTopPx + dp(24)
-        } else {
-            params.x = clamp(lastCompactX, dp(8), (screen.widthPx - targetW - dp(8)).coerceAtLeast(dp(8)))
-            params.y = clamp(
-                lastCompactY,
-                screen.insetTopPx + dp(8),
-                (screen.heightPx - screen.insetBottomPx - targetVideoH - dp(56))
-                    .coerceAtLeast(screen.insetTopPx + dp(8))
-            )
-        }
+        params.height = WindowManager.LayoutParams.WRAP_CONTENT
+        params.x = clamp(lastCompactX, dp(8), (screen.widthPx - targetW - dp(8)).coerceAtLeast(dp(8)))
+        params.y = clamp(
+            lastCompactY,
+            screen.insetTopPx + dp(8),
+            (screen.heightPx - screen.insetBottomPx - targetVideoH - dp(56))
+                .coerceAtLeast(screen.insetTopPx + dp(8))
+        )
         runCatching { windowManager.updateViewLayout(root, params) }
+    }
+
+    private fun applyWebViewFullscreenZoom(enabled: Boolean) {
+        val wv = webView ?: return
+        val flag = if (enabled) "true" else "false"
+        val js = "window.__heYtSetFullscreenZoom && window.__heYtSetFullscreenZoom($flag);"
+        runCatching { wv.evaluateJavascript(js, null) }
     }
 
     private fun attachDragController(header: View) {
@@ -737,20 +857,24 @@ class YouTubePlayerOverlay(private val appContext: Context) {
         val widthPx: Int,
         val heightPx: Int,
         val insetTopPx: Int,
-        val insetBottomPx: Int
+        val insetBottomPx: Int,
+        val insetLeftPx: Int,
+        val insetRightPx: Int
     )
 
     private fun readScreenBounds(): ScreenBounds {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val metrics = windowManager.currentWindowMetrics
             val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
-                WindowInsets.Type.systemBars()
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
             )
             ScreenBounds(
                 widthPx = metrics.bounds.width(),
                 heightPx = metrics.bounds.height(),
                 insetTopPx = insets.top,
-                insetBottomPx = insets.bottom
+                insetBottomPx = insets.bottom,
+                insetLeftPx = insets.left,
+                insetRightPx = insets.right
             )
         } else {
             val dm = appContext.resources.displayMetrics
@@ -758,7 +882,9 @@ class YouTubePlayerOverlay(private val appContext: Context) {
                 widthPx = dm.widthPixels,
                 heightPx = dm.heightPixels,
                 insetTopPx = 0,
-                insetBottomPx = 0
+                insetBottomPx = 0,
+                insetLeftPx = 0,
+                insetRightPx = 0
             )
         }
     }
@@ -1064,6 +1190,45 @@ internal object YouTubeEmbedConfig {
 
       emitDiag('boot');
 
+      var isFullscreenZoom = false;
+      function applyFullscreenZoom() {
+        var el = getManagedIframe() || document.getElementById('player');
+        if (!el) return;
+        if (!isFullscreenZoom) {
+          el.style.position = 'relative';
+          el.style.left = '0';
+          el.style.top = '0';
+          el.style.width = '100%';
+          el.style.height = '100%';
+          el.style.transform = 'none';
+          return;
+        }
+        var vw = window.innerWidth || document.documentElement.clientWidth || 1;
+        var vh = window.innerHeight || document.documentElement.clientHeight || 1;
+        var videoRatio = 16 / 9;
+        var hostRatio = vw / vh;
+        var targetW = vw;
+        var targetH = vh;
+        if (hostRatio >= videoRatio) {
+          targetW = vw;
+          targetH = Math.ceil(vw / videoRatio);
+        } else {
+          targetH = vh;
+          targetW = Math.ceil(vh * videoRatio);
+        }
+        el.style.position = 'fixed';
+        el.style.left = '50%';
+        el.style.top = '50%';
+        el.style.width = targetW + 'px';
+        el.style.height = targetH + 'px';
+        el.style.transform = 'translate(-50%, -50%)';
+      }
+      window.__heYtSetFullscreenZoom = function(enabled) {
+        isFullscreenZoom = !!enabled;
+        applyFullscreenZoom();
+      };
+      window.addEventListener('resize', applyFullscreenZoom);
+
       window.__heYtCleanup = function() {
         try {
           if (progressTimer) {
@@ -1183,6 +1348,7 @@ $topLevelVideoIdLine            playerVars: pVars,
                   player = ev.target;
                 }
                 enforceIframeAttributes();
+                applyFullscreenZoom();
                 emitDiag('player_ready');
                 try { ev.target.setPlaybackQuality(preferredQuality); } catch (e) {}
                 var q = '';

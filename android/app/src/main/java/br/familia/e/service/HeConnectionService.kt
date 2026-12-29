@@ -25,6 +25,7 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import br.familia.e.HeSessionCoordinator
 import br.familia.e.MainActivity
+import br.familia.e.R
 import br.familia.e.data.DeviceStateStore
 
 /**
@@ -320,10 +321,10 @@ class HeConnectionService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Conexão em segundo plano (H & E)",
+            "\u3164\u3164",
             NotificationManager.IMPORTANCE_MIN
         ).apply {
-            description = "Mantém a conexão silenciosa com H em segundo plano."
+            description = ""
             setShowBadge(false)
             enableLights(false)
             enableVibration(false)
@@ -344,9 +345,8 @@ class HeConnectionService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
-            .setContentTitle("H & E")
-            .setContentText("Conexão ativa em segundo plano")
+            .setSmallIcon(R.drawable.ic_notif_custom)
+            .setContentTitle("\u3164\u3164")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)

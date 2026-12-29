@@ -344,29 +344,27 @@ fun ManageConnectionDialog(
                     }
                 }
 
-                Button(
-                    onClick = onOpenNotificationAccess,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = HeColors.ControlBg,
-                        contentColor = HeColors.TextPrimary
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Notifications,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = if (notificationAccessEnabled) {
-                            "Acesso a notificações: Ativo"
-                        } else {
-                            "Ativar envio de notificações"
-                        },
-                        fontSize = 13.sp
-                    )
+                if (!notificationAccessEnabled) {
+                    Button(
+                        onClick = onOpenNotificationAccess,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = HeColors.ControlBg,
+                            contentColor = HeColors.TextPrimary
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Notifications,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Ativar envio de notificações",
+                            fontSize = 13.sp
+                        )
+                    }
                 }
 
                 Button(

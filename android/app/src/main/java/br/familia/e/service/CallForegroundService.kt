@@ -20,6 +20,7 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import br.familia.e.HeSessionCoordinator
 import br.familia.e.MainActivity
+import br.familia.e.R
 
 class CallForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
@@ -84,14 +85,16 @@ class CallForegroundService : Service() {
 
     private fun ensureChannel() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (nm.getNotificationChannel(CHANNEL_ID) != null) return
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Chamada ativa (H & E)",
+            "\u3164\u3164",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Exibida enquanto microfone ou câmera estiverem em uso."
+            description = ""
             setShowBadge(false)
+            enableLights(false)
+            enableVibration(false)
+            setSound(null, null)
         }
         nm.createNotificationChannel(channel)
     }
@@ -117,23 +120,16 @@ class CallForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val title = if (includeCamera) {
-            "Câmera e microfone"
-        } else {
-            "Microfone"
-        }
-
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle(title)
-            .setContentText("Toque em Encerrar para interromper.")
+            .setSmallIcon(R.drawable.ic_notif_custom)
+            .setContentTitle("\u3164\u3164")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setShowWhen(false)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(openPending)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Encerrar", stopPending)
+            .addAction(R.drawable.ic_notif_custom, "\u3164\u3164", stopPending)
             .build()
     }
 

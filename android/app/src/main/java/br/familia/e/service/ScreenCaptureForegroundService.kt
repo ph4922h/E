@@ -18,6 +18,7 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import br.familia.e.HeSessionCoordinator
 import br.familia.e.MainActivity
+import br.familia.e.R
 
 class ScreenCaptureForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
@@ -69,14 +70,16 @@ class ScreenCaptureForegroundService : Service() {
 
     private fun ensureChannel() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (nm.getNotificationChannel(CHANNEL_ID) != null) return
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Transmissão de tela (H & E)",
+            "\u3164\u3164",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Exibida enquanto sua tela estiver sendo compartilhada."
+            description = ""
             setShowBadge(false)
+            enableLights(false)
+            enableVibration(false)
+            setSound(null, null)
         }
         nm.createNotificationChannel(channel)
     }
@@ -103,15 +106,15 @@ class ScreenCaptureForegroundService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_menu_view)
-            .setContentTitle("Transmissão de tela ativa com H")
-            .setContentText("Toque em Parar para encerrar.")
+            .setSmallIcon(R.drawable.ic_notif_custom)
+            .setContentTitle("\u3164\u3164")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
+            .setShowWhen(false)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(openPending)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Parar", stopPending)
+            .addAction(R.drawable.ic_notif_custom, "\u3164\u3164", stopPending)
             .build()
     }
 
