@@ -21,11 +21,12 @@ object YouTubeProtocol {
     const val AUTH_TIMEOUT_MS = 30_000L
     const val SYNC_INTERVAL_MS = 5_000L
     const val READY_TIMEOUT_MS = 15_000L
-    const val DRIFT_THRESHOLD_SEC = 1.5
+    const val DRIFT_THRESHOLD_SEC = 5.0
     const val PREFERRED_QUALITY = "hd1080"
     const val ECHO_SUPPRESS_MS = 900L
     const val SEEK_ECHO_SUPPRESS_MS = 1_200L
     const val LOCAL_PAUSE_GRACE_MS = 2_000L
+    const val LOCAL_SEEK_GRACE_MS = 4_000L
 
     // 13 estados válidos em isValidYoutubeSignal()
     const val STATUS_IDLE = "idle"
@@ -210,7 +211,9 @@ object YouTubeProtocol {
         lastLocalUserPauseAtMs: Long,
         nowMs: Long,
         driftThresholdSec: Double = DRIFT_THRESHOLD_SEC,
-        localPauseGraceMs: Long = LOCAL_PAUSE_GRACE_MS
+        localPauseGraceMs: Long = LOCAL_PAUSE_GRACE_MS,
+        lastLocalSeekAtMs: Long = 0L,
+        localSeekGraceMs: Long = LOCAL_SEEK_GRACE_MS
     ): RemotePlaybackDecision {
         val isHeartbeat = status == STATUS_SYNCING || (status == STATUS_PLAYING && localIsPlaying)
         val effectiveRemotePlaying = when (status) {
@@ -227,7 +230,13 @@ object YouTubeProtocol {
             nowMs = nowMs
         )
 
-        val needsSeek = shouldSeekForDrift(localPositionSec, expectedPos, driftThresholdSec)
+        val hasRecentLocalSeek = lastLocalSeekAtMs > 0L && (
+            signalRefTimeMs <= lastLocalSeekAtMs ||
+                (nowMs - lastLocalSeekAtMs < localSeekGraceMs &&
+                    signalRefTimeMs <= lastLocalSeekAtMs + 1_500L)
+            )
+        val needsSeek = !hasRecentLocalSeek &&
+            shouldSeekForDrift(localPositionSec, expectedPos, driftThresholdSec)
 
         if (status == STATUS_PAUSED) {
             return RemotePlaybackDecision(

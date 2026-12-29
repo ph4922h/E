@@ -265,6 +265,9 @@ class YouTubeSessionManager(
                     stopHeartbeat()
                     playerOverlay.dismiss()
                 }
+                is YouTubeEffect.SwitchTrack -> {
+                    playerOverlay.switchTrack(effect.videoId)
+                }
                 is YouTubeEffect.ApplyRemoteCommand -> {
                     playerOverlay.applyRemoteCommand(effect.command)
                 }
@@ -357,6 +360,18 @@ class YouTubeSessionManager(
             override fun onLocalPause(positionSec: Double) {
                 val myUid = activeUserUid ?: return
                 val effects = stateController.onLocalPause(myUid, positionSec)
+                applyEffects(effects)
+            }
+
+            override fun onLocalSeek(positionSec: Double) {
+                val myUid = activeUserUid ?: return
+                val effects = stateController.onLocalSeek(myUid, positionSec)
+                applyEffects(effects)
+            }
+
+            override fun onLocalVideoChanged(videoId: String, title: String?) {
+                val myUid = activeUserUid ?: return
+                val effects = stateController.onLocalVideoChanged(myUid, videoId, title)
                 applyEffects(effects)
             }
 

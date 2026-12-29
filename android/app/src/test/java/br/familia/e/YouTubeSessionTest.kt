@@ -199,8 +199,9 @@ class YouTubeSessionTest {
         val cmd = playEffects.filterIsInstance<YouTubeEffect.ApplyRemoteCommand>().single().command
         assertEquals(YouTubeRemoteCommandKind.PLAY, cmd.kind)
         assertEquals(13.0, cmd.positionSec, 0.01)
-        assertTrue(YouTubeProtocol.shouldSeekForDrift(10.0, cmd.positionSec))
-        assertFalse(YouTubeProtocol.shouldSeekForDrift(12.2, cmd.positionSec))
+        assertEquals(5.0, YouTubeProtocol.DRIFT_THRESHOLD_SEC, 0.001)
+        assertFalse(YouTubeProtocol.shouldSeekForDrift(10.0, cmd.positionSec))
+        assertTrue(YouTubeProtocol.shouldSeekForDrift(7.5, cmd.positionSec))
 
         // Seek local em E envia status "syncing" (H v2 nunca dispara novo PLAY em seek)
         val seekWrite = ctrl.onLocalSeek(eUid, 45.5, now + 6_000L)
@@ -549,7 +550,7 @@ class YouTubeSessionTest {
         )
         assertTrue(dupPlay.isEmpty())
 
-        // Heartbeat "syncing" com drift > 1.5s gera apenas SEEK
+        // Heartbeat "syncing" com drift > 5.0s gera apenas SEEK
         val driftSync = ctrl.onIncomingSignal(
             accept.copy(
                 status = YouTubeProtocol.STATUS_SYNCING,
@@ -624,6 +625,93 @@ class YouTubeSessionTest {
         assertEquals(YouTubeRemoteCommandKind.PLAY, resumeCmd.kind)
         assertEquals(YouTubePhase.PLAYING, ctrl.uiState.phase)
         assertTrue(ctrl.uiState.isPlaying)
+    }
+
+    @Test
+    fun driftToleranceSeekPingPongAndPlaylistSwitch() {
+        val ctrl = YouTubeSessionStateController()
+        val now = 2_000_000L
+        ctrl.onIncomingSignal(
+            makeAuthRequest(
+                reqId = "yt_req_sync_5s",
+                nowMs = now
+            ).copy(
+                videoUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLTEST12345"
+            ),
+            eUid,
+            now
+        )
+        val accept = ctrl.respondToAuth(true, eUid, now + 1_000L)
+            .filterIsInstance<YouTubeEffect.WriteSignal>().single().payload
+        ctrl.onLocalPlayerReady(eUid, "hd1080", now + 2_000L)
+        ctrl.onIncomingSignal(
+            accept.copy(
+                status = YouTubeProtocol.STATUS_PLAYING,
+                originUid = hUid,
+                actionSeq = 10L,
+                positionSec = 60.0,
+                hReady = true,
+                hPlaying = true,
+                refTimeMs = now + 3_000L
+            ),
+            eUid,
+            now + 3_000L
+        )
+        // Drift de 4.5s não dispara SEEK (tolerância unificada = 5.0s)
+        assertEquals(5.0, YouTubeProtocol.DRIFT_THRESHOLD_SEC, 0.001)
+        val smallDrift = ctrl.onIncomingSignal(
+            accept.copy(
+                status = YouTubeProtocol.STATUS_SYNCING,
+                originUid = hUid,
+                actionSeq = 11L,
+                positionSec = 64.5,
+                hReady = true,
+                hPlaying = true,
+                refTimeMs = now + 4_000L
+            ),
+            eUid,
+            now + 4_000L
+        )
+        assertTrue(smallDrift.filterIsInstance<YouTubeEffect.ApplyRemoteCommand>().isEmpty())
+
+        // Seek local para 120s suprime heartbeat atrasado (67s) evitando ping-pong
+        ctrl.onLocalSeek(eUid, 120.0, now + 5_000L)
+        val staleAfterSeek = ctrl.onIncomingSignal(
+            accept.copy(
+                status = YouTubeProtocol.STATUS_SYNCING,
+                originUid = hUid,
+                actionSeq = 12L,
+                positionSec = 67.0,
+                hReady = true,
+                hPlaying = true,
+                refTimeMs = now + 4_900L
+            ),
+            eUid,
+            now + 5_300L
+        )
+        assertTrue(staleAfterSeek.filterIsInstance<YouTubeEffect.ApplyRemoteCommand>().isEmpty())
+        assertEquals(120.0, ctrl.uiState.positionSec, 0.01)
+
+        // Troca de faixa na playlist enviada pelo H dispara SwitchTrack com o videoId exato
+        val newTrackId = "abcDEF12345"
+        val trackSwitchEffects = ctrl.onIncomingSignal(
+            accept.copy(
+                status = YouTubeProtocol.STATUS_SYNCING,
+                originUid = hUid,
+                actionSeq = 13L,
+                videoId = newTrackId,
+                videoUrl = "https://www.youtube.com/watch?v=$newTrackId&list=PLTEST12345",
+                positionSec = 0.0,
+                hReady = true,
+                hPlaying = true,
+                refTimeMs = now + 10_000L
+            ),
+            eUid,
+            now + 10_000L
+        )
+        val switchFx = trackSwitchEffects.filterIsInstance<YouTubeEffect.SwitchTrack>().single()
+        assertEquals(newTrackId, switchFx.videoId)
+        assertEquals(newTrackId, ctrl.uiState.videoId)
     }
 
     @Test

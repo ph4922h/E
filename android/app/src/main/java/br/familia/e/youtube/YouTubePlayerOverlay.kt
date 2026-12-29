@@ -56,6 +56,8 @@ class YouTubePlayerOverlay(private val appContext: Context) {
         fun onPlayerReady(quality: String?)
         fun onLocalPlay(positionSec: Double)
         fun onLocalPause(positionSec: Double)
+        fun onLocalSeek(positionSec: Double)
+        fun onLocalVideoChanged(videoId: String, title: String?)
         fun onLocalProgress(positionSec: Double)
         fun onLocalQuality(quality: String?)
         fun onPlayerError(code: String, message: String)
@@ -245,6 +247,16 @@ class YouTubePlayerOverlay(private val appContext: Context) {
                 YouTubeProtocol.ECHO_SUPPRESS_MS
             }
             val js = "window.__heYtApplyCommand && window.__heYtApplyCommand('$kind', $pos, $suppressMs, ${YouTubeProtocol.DRIFT_THRESHOLD_SEC});"
+            runCatching { wv.evaluateJavascript(js, null) }
+        }
+    }
+
+    fun switchTrack(videoId: String) {
+        val safeId = videoId.trim().replace(Regex("[^A-Za-z0-9_-]"), "")
+        if (!YouTubeProtocol.isValidVideoId(safeId)) return
+        mainHandler.post {
+            val wv = webView ?: return@post
+            val js = "window.__heYtSwitchTrack && window.__heYtSwitchTrack('$safeId');"
             runCatching { wv.evaluateJavascript(js, null) }
         }
     }
@@ -676,6 +688,11 @@ class YouTubePlayerOverlay(private val appContext: Context) {
                     "ready" -> cb.onPlayerReady(json.optString("quality").takeIf { it.isNotBlank() })
                     "play" -> cb.onLocalPlay(json.optDouble("positionSec", 0.0))
                     "pause" -> cb.onLocalPause(json.optDouble("positionSec", 0.0))
+                    "seek" -> cb.onLocalSeek(json.optDouble("positionSec", 0.0))
+                    "video_changed" -> cb.onLocalVideoChanged(
+                        json.optString("videoId"),
+                        json.optString("title").takeIf { it.isNotBlank() }
+                    )
                     "progress" -> cb.onLocalProgress(json.optDouble("positionSec", 0.0))
                     "quality" -> cb.onLocalQuality(json.optString("quality").takeIf { it.isNotBlank() })
                     "error" -> {
@@ -973,6 +990,9 @@ internal object YouTubeEmbedConfig {
       var listId = '$safeListId';
       var listIndexZeroBased = $safeListIdx;
       var playlistPositioned = false;
+      var lastTrackId = videoId;
+      var pendingSwitchVideoId = '';
+      var lastProgressSec = -1;
       var playerOrigin = '$playerOrigin';
       var playerReferer = '$playerReferer';
 
@@ -1065,16 +1085,18 @@ internal object YouTubeEmbedConfig {
             return;
           }
           var localPos = Number(player.getCurrentTime ? player.getCurrentTime() : 0) || 0;
-          var drifted = Math.abs(localPos - posSec) > (driftThreshold || 1.5);
+          var drifted = Math.abs(localPos - posSec) > (driftThreshold || 5.0);
           if (kind === 'seek') {
             if (drifted) {
               suppressUntilMs = Date.now() + (suppressMs || 1200);
+              lastProgressSec = Math.max(0, posSec);
               player.seekTo(Math.max(0, posSec), true);
             }
             return;
           }
           if (drifted) {
             suppressUntilMs = Date.now() + (suppressMs || 900);
+            lastProgressSec = Math.max(0, posSec);
             player.seekTo(Math.max(0, posSec), true);
           }
           if (kind === 'play') {
@@ -1088,6 +1110,33 @@ internal object YouTubeEmbedConfig {
               suppressUntilMs = Date.now() + (suppressMs || 900);
               player.pauseVideo();
             }
+          }
+        } catch (e) {}
+      };
+
+      window.__heYtSwitchTrack = function(nextVideoId) {
+        if (!nextVideoId) return;
+        if (!player) {
+          pendingSwitchVideoId = nextVideoId;
+          return;
+        }
+        if (nextVideoId === lastTrackId) return;
+        try {
+          suppressUntilMs = Date.now() + 1800;
+          lastTrackId = nextVideoId;
+          lastProgressSec = 0;
+          if (listId && typeof player.getPlaylist === 'function' && typeof player.playVideoAt === 'function') {
+            var pl = player.getPlaylist();
+            if (pl && pl.length) {
+              var idx = pl.indexOf(nextVideoId);
+              if (idx >= 0) {
+                player.playVideoAt(idx);
+                return;
+              }
+            }
+          }
+          if (typeof player.loadVideoById === 'function') {
+            player.loadVideoById(nextVideoId, 0);
           }
         } catch (e) {}
       };
@@ -1135,13 +1184,31 @@ $topLevelVideoIdLine            playerVars: pVars,
                 try { ev.target.setPlaybackQuality(preferredQuality); } catch (e) {}
                 var q = '';
                 try { q = ev.target.getPlaybackQuality() || preferredQuality; } catch (e) { q = preferredQuality; }
+                try {
+                  var initVd = ev.target.getVideoData && ev.target.getVideoData();
+                  if (initVd && initVd.video_id) {
+                    lastTrackId = initVd.video_id;
+                  }
+                } catch (e) {}
+                if (pendingSwitchVideoId) {
+                  var swId = pendingSwitchVideoId;
+                  pendingSwitchVideoId = '';
+                  window.__heYtSwitchTrack(swId);
+                }
                 emit({ event: 'ready', quality: q });
                 if (progressTimer) clearInterval(progressTimer);
                 progressTimer = setInterval(function() {
                   if (!player || !player.getCurrentTime) return;
                   try {
                     var t = Number(player.getCurrentTime() || 0);
-                    if (isFinite(t)) emit({ event: 'progress', positionSec: t });
+                    if (isFinite(t)) {
+                      if (lastProgressSec >= 0 && Date.now() >= suppressUntilMs && Math.abs(t - lastProgressSec) > 5.0) {
+                        suppressUntilMs = Date.now() + 900;
+                        emit({ event: 'seek', positionSec: t });
+                      }
+                      lastProgressSec = t;
+                      emit({ event: 'progress', positionSec: t });
+                    }
                   } catch (e) {}
                 }, 500);
               },
@@ -1154,6 +1221,14 @@ $topLevelVideoIdLine            playerVars: pVars,
                 var pos = 0;
                 try { pos = Number(ev.target.getCurrentTime() || 0); } catch (e) {}
                 if (ev.data === 1) {
+                  try {
+                    var vd = ev.target.getVideoData && ev.target.getVideoData();
+                    if (vd && vd.video_id && vd.video_id !== lastTrackId) {
+                      lastTrackId = vd.video_id;
+                      lastProgressSec = pos;
+                      emit({ event: 'video_changed', videoId: vd.video_id, title: vd.title || '' });
+                    }
+                  } catch (e) {}
                   emit({ event: 'play', positionSec: pos });
                 } else if (ev.data === 2) {
                   emit({ event: 'pause', positionSec: pos });
