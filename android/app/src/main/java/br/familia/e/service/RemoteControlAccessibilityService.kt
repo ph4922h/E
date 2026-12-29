@@ -183,5 +183,28 @@ class RemoteControlAccessibilityService : AccessibilityService() {
                     onDone(false)
                 }
         }
+
+        fun performGlobalNav(action: String, onDone: (Boolean) -> Unit) {
+            val svc = instance
+            if (svc == null) {
+                onDone(false)
+                return
+            }
+            val globalAction = when (action) {
+                "back" -> GLOBAL_ACTION_BACK
+                "home" -> GLOBAL_ACTION_HOME
+                "recents" -> GLOBAL_ACTION_RECENTS
+                else -> {
+                    onDone(false)
+                    return
+                }
+            }
+            runCatching { svc.performGlobalAction(globalAction) }
+                .onSuccess { ok -> onDone(ok) }
+                .onFailure {
+                    Log.w(TAG, "performGlobalNav($action) failed: ${it.message}")
+                    onDone(false)
+                }
+        }
     }
 }

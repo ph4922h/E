@@ -1220,6 +1220,30 @@ class HeWebRtcManager(
                     }
                 }
             }
+            "remote_nav" -> {
+                if (!screenSessionActive) return
+                if (!RemoteControlAccessibilityService.isServiceEnabled(appContext)) {
+                    sendScreenControlMessage(
+                        JSONObject()
+                            .put("type", "remote_control_error")
+                            .put("code", "accessibility_disabled")
+                    )
+                    return
+                }
+                val action = json.optString("action", "")
+                if (action != "back" && action != "home" && action != "recents") return
+                mainHandler.post {
+                    RemoteControlAccessibilityService.performGlobalNav(action) { ok ->
+                        if (!ok) {
+                            sendScreenControlMessage(
+                                JSONObject()
+                                    .put("type", "remote_control_error")
+                                    .put("code", "gesture_failed")
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 
