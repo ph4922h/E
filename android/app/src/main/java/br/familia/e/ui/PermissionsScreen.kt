@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Monitor
 import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -57,6 +58,7 @@ private fun iconForPermission(permission: DevicePermission): ImageVector {
         DevicePermission.NOTIFICATIONS -> Icons.Rounded.Notifications
         DevicePermission.OVERLAY -> Icons.Rounded.Layers
         DevicePermission.BACKGROUND -> Icons.Rounded.BatteryChargingFull
+        DevicePermission.ACCESSIBILITY -> Icons.Rounded.TouchApp
     }
 }
 

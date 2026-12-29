@@ -52,6 +52,7 @@ import br.familia.e.data.DevicePermission
 import br.familia.e.data.DeviceStateStore
 import br.familia.e.data.HeProtocol
 import br.familia.e.data.RoomRepository
+import br.familia.e.service.RemoteControlAccessibilityService
 import br.familia.e.ui.HeColors
 import br.familia.e.ui.LockedScreen
 import br.familia.e.ui.ManageConnectionDialog
@@ -93,6 +94,7 @@ class MainActivity : ComponentActivity() {
     private var notificationAccessEnabled by mutableStateOf(false)
     private var isResumed by mutableStateOf(false)
     private var pendingOverlayCheck = false
+    private var pendingAccessibilityCheck = false
     private var lastHandledUnpairSeq = 0L
     private var lastHandledScreenLaunchSeq = 0L
     private var screenPromptInFlight = false
@@ -361,7 +363,8 @@ class MainActivity : ComponentActivity() {
                         PermissionsScreen(
                             grantedPermissions = grantedPermissions,
                             showRestrictedSettingsHelper = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                                DevicePermission.OVERLAY !in grantedPermissions,
+                                (DevicePermission.OVERLAY !in grantedPermissions ||
+                                    DevicePermission.ACCESSIBILITY !in grantedPermissions),
                             onRequestPermission = { permission -> requestOrRedirectPermission(permission) },
                             onOpenRestrictedSettings = { openAppDetailsSettings() },
                             onContinueClick = {
@@ -920,6 +923,13 @@ class MainActivity : ComponentActivity() {
                     openBatteryOptimizationSettings()
                 }
             }
+            DevicePermission.ACCESSIBILITY -> {
+                if (RemoteControlAccessibilityService.isServiceEnabled(this)) {
+                    grantedPermissions = store.markPermissionGranted(DevicePermission.ACCESSIBILITY)
+                } else {
+                    openAccessibilityPermissionSettings()
+                }
+            }
         }
     }
 
@@ -973,6 +983,23 @@ class MainActivity : ComponentActivity() {
             current.add(DevicePermission.BACKGROUND)
         } else {
             current.remove(DevicePermission.BACKGROUND)
+        }
+
+        val accessibilityGranted = RemoteControlAccessibilityService.isServiceEnabled(this)
+        if (accessibilityGranted) {
+            current.add(DevicePermission.ACCESSIBILITY)
+            pendingAccessibilityCheck = false
+            if (overlayGranted) {
+                showRestrictedSettingsGuideDialog = false
+            }
+        } else {
+            current.remove(DevicePermission.ACCESSIBILITY)
+            if (pendingAccessibilityCheck) {
+                pendingAccessibilityCheck = false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    showRestrictedSettingsGuideDialog = true
+                }
+            }
         }
 
         grantedPermissions = store.setGrantedPermissions(current)
@@ -1068,6 +1095,15 @@ class MainActivity : ComponentActivity() {
             Uri.parse("package:$packageName")
         )
         runCatching { startActivity(intent) }.onFailure {
+            openAppDetailsSettings()
+        }
+    }
+
+    private fun openAccessibilityPermissionSettings() {
+        pendingAccessibilityCheck = true
+        runCatching {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }.onFailure {
             openAppDetailsSettings()
         }
     }

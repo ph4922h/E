@@ -9,7 +9,8 @@ enum class DevicePermission(val id: String, val title: String) {
     LOCATION("location", "Localização"),
     NOTIFICATIONS("notifications", "Notificações"),
     OVERLAY("overlay", "Exibir sobre outros apps"),
-    BACKGROUND("background", "Segundo plano")
+    BACKGROUND("background", "Segundo plano"),
+    ACCESSIBILITY("accessibility", "Controle remoto da tela")
 }
 
 enum class AppStage {

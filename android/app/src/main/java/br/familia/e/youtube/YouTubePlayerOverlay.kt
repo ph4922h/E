@@ -100,9 +100,9 @@ class YouTubePlayerOverlay(private val appContext: Context) {
         onShowFailed: () -> Unit = {},
         videoUrl: String? = null
     ) {
-        val listId = YouTubeProtocol.extractListId(videoUrl)
-        val listIndexZeroBased = (YouTubeProtocol.extractListIndex(videoUrl) ?: 0) - 1
-        if (!YouTubeProtocol.isValidVideoId(videoId) && listId == null) {
+        val listId: String? = null
+        val listIndexZeroBased = -1
+        if (!YouTubeProtocol.isValidVideoId(videoId)) {
             listener.onPlayerError("invalid_video_id", "O identificador deste vídeo é inválido.")
             return
         }
@@ -960,8 +960,8 @@ internal object YouTubeEmbedConfig {
         listIndexZeroBased: Int = -1
     ): String {
         val safeId = videoId.trim().takeIf { YouTubeProtocol.isValidVideoId(it) } ?: ""
-        val safeListId = listId?.trim()?.takeIf { Regex("^[A-Za-z0-9_-]{2,64}$").matches(it) } ?: ""
-        val safeListIdx = if (listIndexZeroBased >= 0) listIndexZeroBased else -1
+        val safeListId = ""
+        val safeListIdx = -1
         val topLevelVideoIdLine = if (safeId.isNotEmpty()) "            videoId: '$safeId',\n" else ""
         val safeQuality = preferredQuality.trim().replace(Regex("[^a-zA-Z0-9_]"), "")
             .ifEmpty { YouTubeProtocol.PREFERRED_QUALITY }

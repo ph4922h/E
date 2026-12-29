@@ -26,6 +26,7 @@ object HeProtocol {
     const val SIGNAL_STATUS_ENDED = "ended"
 
     const val DATA_CHANNEL_CONTROLS = "controls"
+    const val DATA_CHANNEL_SCREEN_CONTROLS = "screen_controls"
     const val CONTROL_TYPE_DEVICE_LOCK_STATE = "device_lock_state"
     const val LOCK_STATE_FRESH_WINDOW_MS = 2 * 60 * 1000L
     const val CONTROL_LOCK_KEEPALIVE_INTERVAL_MS = 30_000L

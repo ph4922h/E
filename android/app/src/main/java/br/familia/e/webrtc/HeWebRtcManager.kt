@@ -22,6 +22,7 @@ import br.familia.e.data.IceCandidatePayload
 import br.familia.e.data.PeerConnPhase
 import br.familia.e.data.RoomRepository
 import br.familia.e.data.SignalDoc
+import br.familia.e.service.RemoteControlAccessibilityService
 import br.familia.e.telemetry.DeviceLockSnapshot
 import com.google.firebase.firestore.ListenerRegistration
 import org.json.JSONObject
@@ -95,6 +96,7 @@ class HeWebRtcManager(
 
     // Estado da sessão de transmissão de tela
     private var screenPc: PeerConnection? = null
+    private var screenDataChannel: DataChannel? = null
     private var screenCandidatesListener: ListenerRegistration? = null
     private val screenIceQueue = IceCandidateQueue()
     private var screenVideoSource: VideoSource? = null
@@ -968,6 +970,12 @@ class HeWebRtcManager(
                 screenPc = pc
 
                 pc.addTrack(videoTrack, listOf("he_screen"))
+                val screenDc = runCatching {
+                    pc.createDataChannel(HeProtocol.DATA_CHANNEL_SCREEN_CONTROLS, DataChannel.Init())
+                }.getOrNull()
+                if (screenDc != null) {
+                    attachScreenControlsDataChannel(screenDc)
+                }
 
                 roomRepository.clearCandidates(roomCode, HeProtocol.SIGNAL_SCREEN) {
                     executor.execute {
@@ -1093,11 +1101,135 @@ class HeWebRtcManager(
         screenVideoSource?.let { runCatching { it.dispose() } }
         screenVideoSource = null
 
+        screenDataChannel?.let { dc ->
+            runCatching {
+                dc.unregisterObserver()
+                dc.close()
+                dc.dispose()
+            }
+        }
+        screenDataChannel = null
+
         screenPc?.let { pc ->
             runCatching { pc.close() }
             runCatching { pc.dispose() }
         }
         screenPc = null
+    }
+
+    private fun attachScreenControlsDataChannel(dc: DataChannel) {
+        screenDataChannel?.let { old ->
+            runCatching {
+                old.unregisterObserver()
+                old.close()
+            }
+        }
+        screenDataChannel = dc
+        dc.registerObserver(object : DataChannel.Observer {
+            override fun onBufferedAmountChange(previousAmount: Long) = Unit
+
+            override fun onStateChange() {
+                Log.i(TAG, "screen_controls DataChannel state=${dc.state()}")
+                if (dc.state() == DataChannel.State.OPEN) {
+                    sendScreenControlMessage(
+                        JSONObject()
+                            .put("type", "remote_control_state")
+                            .put("enabled", RemoteControlAccessibilityService.isServiceEnabled(appContext))
+                    )
+                }
+            }
+
+            override fun onMessage(buffer: DataChannel.Buffer?) {
+                if (buffer == null || buffer.binary) return
+                val data = buffer.data ?: return
+                val bytes = ByteArray(data.remaining())
+                data.get(bytes)
+                val raw = String(bytes, Charsets.UTF_8)
+                executor.execute { handleScreenControlCommand(raw) }
+            }
+        })
+    }
+
+    private fun handleScreenControlCommand(rawJson: String) {
+        val json = runCatching { JSONObject(rawJson) }.getOrNull() ?: return
+        when (json.optString("type")) {
+            "remote_control_ping" -> {
+                sendScreenControlMessage(
+                    JSONObject()
+                        .put("type", "remote_control_state")
+                        .put("enabled", RemoteControlAccessibilityService.isServiceEnabled(appContext))
+                )
+            }
+            "remote_tap" -> {
+                if (!screenSessionActive) return
+                if (!RemoteControlAccessibilityService.isServiceEnabled(appContext)) {
+                    sendScreenControlMessage(
+                        JSONObject()
+                            .put("type", "remote_control_error")
+                            .put("code", "accessibility_disabled")
+                    )
+                    return
+                }
+                val x = json.optDouble("x", Double.NaN)
+                val y = json.optDouble("y", Double.NaN)
+                if (!x.isFinite() || !y.isFinite()) return
+                mainHandler.post {
+                    RemoteControlAccessibilityService.performTap(x, y) { ok ->
+                        if (!ok) {
+                            sendScreenControlMessage(
+                                JSONObject()
+                                    .put("type", "remote_control_error")
+                                    .put("code", "gesture_failed")
+                            )
+                        }
+                    }
+                }
+            }
+            "remote_swipe" -> {
+                if (!screenSessionActive) return
+                if (!RemoteControlAccessibilityService.isServiceEnabled(appContext)) {
+                    sendScreenControlMessage(
+                        JSONObject()
+                            .put("type", "remote_control_error")
+                            .put("code", "accessibility_disabled")
+                    )
+                    return
+                }
+                val arr = json.optJSONArray("points") ?: return
+                if (arr.length() < 2) return
+                val pts = mutableListOf<Pair<Double, Double>>()
+                for (i in 0 until minOf(arr.length(), 32)) {
+                    val item = arr.optJSONArray(i) ?: continue
+                    val px = item.optDouble(0, Double.NaN)
+                    val py = item.optDouble(1, Double.NaN)
+                    if (px.isFinite() && py.isFinite()) {
+                        pts.add(Pair(px, py))
+                    }
+                }
+                if (pts.size < 2) return
+                val dur = json.optLong("durationMs", 240L).coerceIn(80L, 1200L)
+                mainHandler.post {
+                    RemoteControlAccessibilityService.performSwipe(pts, dur) { ok ->
+                        if (!ok) {
+                            sendScreenControlMessage(
+                                JSONObject()
+                                    .put("type", "remote_control_error")
+                                    .put("code", "gesture_failed")
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun sendScreenControlMessage(payload: JSONObject) {
+        val dc = screenDataChannel ?: return
+        if (dc.state() != DataChannel.State.OPEN) return
+        val bytes = payload.toString().toByteArray(Charsets.UTF_8)
+        runCatching {
+            dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
+        }
     }
 
     private fun computeScreenCaptureSize(): Pair<Int, Int> {

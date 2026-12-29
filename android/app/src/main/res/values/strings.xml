@@ -1,4 +1,6 @@
 <resources>
     <string name="app_name">H &amp; E</string>
     <string name="notification_listener_label">H &amp; E — Compartilhar notificações</string>
+    <string name="accessibility_service_label">H &amp; E — Controle remoto da tela</string>
+    <string name="accessibility_service_description">Permite que o aparelho H envie toques e arrastos durante a transmissão de tela autorizada.</string>
 </resources>
