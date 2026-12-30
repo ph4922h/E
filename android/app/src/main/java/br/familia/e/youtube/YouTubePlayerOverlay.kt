@@ -23,10 +23,12 @@ import android.text.TextUtils
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.webkit.ConsoleMessage
@@ -97,6 +99,11 @@ class YouTubePlayerOverlay(private val appContext: Context) {
     private var expandedAtElapsedMs = 0L
 
     private var fullscreenControlsVisible = false
+    private val reapplyFullscreenBarsRunnable = Runnable {
+        if (isExpanded) {
+            syncFullscreenSafeInsets()
+        }
+    }
     private var lastCompactX = 0
     private var lastCompactY = 0
     private var compactPositionInitialized = false
@@ -206,10 +213,50 @@ class YouTubePlayerOverlay(private val appContext: Context) {
                 this.y = y
             }
 
-            val root = FrameLayout(appContext).apply {
+            val root = ImmersiveOverlayContainer(
+                context = appContext,
+                onWindowFocusChangedCb = { hasFocus ->
+                    if (hasFocus && isExpanded) {
+                        syncFullscreenSafeInsets()
+                    }
+                },
+                onBackPressedCb = {
+                    if (isExpanded) {
+                        setExpanded(false)
+                        true
+                    } else {
+                        false
+                    }
+                }
+            ).apply {
                 elevation = dp(10).toFloat()
                 background = createCompactBackground()
                 clipToOutline = true
+                isFocusable = true
+                isFocusableInTouchMode = true
+                setOnApplyWindowInsetsListener { v, insets ->
+                    if (isExpanded) {
+                        applyFullscreenSystemBars(v, true)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            WindowInsets.CONSUMED
+                        } else {
+                            @Suppress("DEPRECATION")
+                            insets.consumeSystemWindowInsets()
+                        }
+                    } else {
+                        v.onApplyWindowInsets(insets)
+                    }
+                }
+                @Suppress("DEPRECATION")
+                setOnSystemUiVisibilityChangeListener { visibility ->
+                    if (!isExpanded) return@setOnSystemUiVisibilityChangeListener
+                    val navVisible = (visibility and View.SYSTEM_UI_FLAG_HIDE_NAVIGATION) == 0
+                    val statusVisible = (visibility and View.SYSTEM_UI_FLAG_FULLSCREEN) == 0
+                    if (navVisible || statusVisible) {
+                        mainHandler.removeCallbacks(reapplyFullscreenBarsRunnable)
+                        mainHandler.postDelayed(reapplyFullscreenBarsRunnable, 120L)
+                    }
+                }
             }
 
             val stack = LinearLayout(appContext).apply {
@@ -326,6 +373,7 @@ class YouTubePlayerOverlay(private val appContext: Context) {
 
     private fun dismissInternal() {
         mainHandler.removeCallbacks(hideFullscreenControlsRunnable)
+        mainHandler.removeCallbacks(reapplyFullscreenBarsRunnable)
         fullscreenControlsOverlay?.animate()?.cancel()
         unregisterSystemDialogReceiver()
         val root = rootContainer
@@ -547,7 +595,6 @@ class YouTubePlayerOverlay(private val appContext: Context) {
         val params = windowParams ?: return
         if (isExpanded == expand) return
 
-        val screen = readScreenBounds()
         if (expand) {
             lastCompactX = params.x
             lastCompactY = params.y
@@ -555,9 +602,11 @@ class YouTubePlayerOverlay(private val appContext: Context) {
             expandedAtElapsedMs = SystemClock.elapsedRealtime()
 
             root.background = ColorDrawable(Color.BLACK)
+            stack.setBackgroundColor(Color.BLACK)
+            host.setBackgroundColor(Color.BLACK)
             root.clipToOutline = false
             root.elevation = 0f
-            root.setPadding(screen.insetLeftPx, screen.insetTopPx, screen.insetRightPx, screen.insetBottomPx)
+            root.setPadding(0, 0, 0, 0)
 
             stack.layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -576,23 +625,34 @@ class YouTubePlayerOverlay(private val appContext: Context) {
             params.x = 0
             params.y = 0
             params.screenOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            params.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            @Suppress("DEPRECATION")
+            params.flags = WindowManager.LayoutParams.FLAG_FULLSCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 params.layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                params.fitInsetsTypes = 0
             }
             runCatching { windowManager.updateViewLayout(root, params) }
+            root.requestFocus()
+            applyFullscreenSystemBars(root, true)
 
-            // Reaplica insets seguros após concluir a rotação para horizontal (evita encostar na barra de notificações)
-            mainHandler.postDelayed({ syncFullscreenSafeInsets() }, 160L)
-            mainHandler.postDelayed({ syncFullscreenSafeInsets() }, 380L)
+            mainHandler.removeCallbacks(reapplyFullscreenBarsRunnable)
+            mainHandler.postDelayed(reapplyFullscreenBarsRunnable, 160L)
+            mainHandler.postDelayed({ if (isExpanded) syncFullscreenSafeInsets() }, 400L)
+            mainHandler.postDelayed({ if (isExpanded) syncFullscreenSafeInsets() }, 800L)
         } else {
             isExpanded = false
+            mainHandler.removeCallbacks(reapplyFullscreenBarsRunnable)
             hideFullscreenControls(animated = false)
+            applyFullscreenSystemBars(root, false)
 
             root.background = createCompactBackground()
+            stack.setBackgroundColor(Color.TRANSPARENT)
             root.clipToOutline = true
             root.elevation = dp(10).toFloat()
             root.setPadding(0, 0, 0, 0)
@@ -611,6 +671,9 @@ class YouTubePlayerOverlay(private val appContext: Context) {
                 params.layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                params.fitInsetsTypes = WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars()
+            }
 
             reapplyCompactBounds()
             mainHandler.postDelayed({
@@ -624,8 +687,35 @@ class YouTubePlayerOverlay(private val appContext: Context) {
     private fun syncFullscreenSafeInsets() {
         val root = rootContainer ?: return
         if (!isExpanded) return
-        val screen = readScreenBounds()
-        root.setPadding(screen.insetLeftPx, screen.insetTopPx, screen.insetRightPx, screen.insetBottomPx)
+        root.setPadding(0, 0, 0, 0)
+        root.background = ColorDrawable(Color.BLACK)
+        applyFullscreenSystemBars(root, true)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyFullscreenSystemBars(view: View, hidden: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val ctrl = view.windowInsetsController
+            if (ctrl != null) {
+                if (hidden) {
+                    ctrl.systemBarsBehavior =
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    ctrl.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                } else {
+                    ctrl.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                }
+            }
+        }
+        view.systemUiVisibility = if (hidden) {
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+        } else {
+            View.SYSTEM_UI_FLAG_VISIBLE
+        }
     }
 
     private fun reapplyCompactBounds() {
@@ -945,6 +1035,26 @@ class YouTubePlayerOverlay(private val appContext: Context) {
         runCatching { wv.loadUrl("about:blank") }
         runCatching { wv.clearHistory() }
         runCatching { wv.destroy() }
+    }
+
+    private class ImmersiveOverlayContainer(
+        context: Context,
+        private val onWindowFocusChangedCb: (Boolean) -> Unit,
+        private val onBackPressedCb: () -> Boolean
+    ) : FrameLayout(context) {
+        override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+            super.onWindowFocusChanged(hasWindowFocus)
+            onWindowFocusChangedCb(hasWindowFocus)
+        }
+
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+            if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                if (onBackPressedCb()) {
+                    return true
+                }
+            }
+            return super.dispatchKeyEvent(event)
+        }
     }
 
     private class TouchObservingFrameLayout(
@@ -1416,6 +1526,8 @@ internal object YouTubeEmbedConfig {
             playsinline: 1,
             rel: 0,
             modestbranding: 1,
+            iv_load_policy: 3,
+            cc_load_policy: 0,
             fs: 0,
             enablejsapi: 1,
             origin: playerOrigin,
