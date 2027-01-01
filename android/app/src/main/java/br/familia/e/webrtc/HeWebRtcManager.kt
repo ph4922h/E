@@ -474,10 +474,10 @@ class HeWebRtcManager(
             return null
         }
 
-        // Prefere câmera traseira (suporte à lanterna), fallback para frontal
-        val backName = deviceNames.firstOrNull { enumerator.isBackFacing(it) }
+        // Prefere câmera frontal, fallback para traseira
         val frontName = deviceNames.firstOrNull { enumerator.isFrontFacing(it) }
-        val selectedName = backName ?: frontName ?: deviceNames.first()
+        val backName = deviceNames.firstOrNull { enumerator.isBackFacing(it) }
+        val selectedName = frontName ?: backName ?: deviceNames.first()
         currentCameraFacing = if (enumerator.isFrontFacing(selectedName)) "front" else "back"
 
         val capturer = enumerator.createCapturer(selectedName, object : CameraVideoCapturer.CameraEventsHandler {
